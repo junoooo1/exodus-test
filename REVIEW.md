@@ -6,7 +6,7 @@
 **Repository:** <https://github.com/junoooo1/exodus-test>  
 **Release:** <https://github.com/junoooo1/exodus-test/releases/latest>  
 **Built with AI assistance.** Expect rough edges or unknown bugs. No warranty. See
-[Credits & disclaimer](README.md#-credits--disclaimer).
+[Credits and disclaimer](README.md#credits-and-disclaimer).
 
 ---
 
@@ -22,6 +22,7 @@
 | Patch list | `tools/patch-copy.js` | Every edit made to the copied Exodus files, each with a marker comment |
 | Full app source | `install/resources/app/` | The complete 801-file patched app source that ships inside the installer |
 | Hashes manifest | `installer/release-manifest.json` | Release size/hash, payload hash, base `app.asar` hash, patched-file hashes |
+| One-command check | `tools/verify-release.ps1` | Checks a setup exe + its embedded payload against this repo without running it |
 
 Quick hash check (PowerShell):
 
@@ -32,7 +33,18 @@ Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256 | Format-List
 
 If the hash or size does not match, **do not run it**. Download it again from the official
 [Releases page](https://github.com/junoooo1/exodus-test/releases/latest), or use the
-[manual source install](README.md#-manual-install-from-source-nodejs-2212-and-npm).
+[manual source install](README.md#manual-install-from-source-nodejs-2212-and-npm).
+
+Or run the bundled checker, which reads the exe as data without running it and compares it with
+this repo (needs the cloned repo):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -Setup .\ExodusTest-Setup.exe
+```
+
+It checks the exe hash/size, the embedded `payload.zip` hash, all 801 files in the payload against
+`install/resources/app`, the three `sim-source/` files, RAT-style API names in the project code and
+the network hosts referenced in the code. Expected result: 14 `[PASS]` lines and exit code 0.
 
 ---
 
@@ -47,10 +59,11 @@ Exodus Test is built from three kinds of files:
 | `sim-source/src/app/main/sim-main.js` | ~1,536 lines, 60 KB | Main-process simulation layer (fresh profiles start at zero) |
 | `sim-source/src/static/sim/sim.js` | ~2,538 lines, 106 KB | Renderer UI + Native Redux store hydration |
 | `sim-source/src/static/sim/sim.css` | ~2,604 lines, 63 KB | Styles for the dialog/panel |
-| `installer/ExodusTestSetup.cs` | 346 lines, 15 KB | Standalone installer (`ExodusTest-Setup.exe`) |
-| `installer/build.ps1` | 80 lines, 3 KB | Builds the standalone installer |
-| `tools/extract-copy.js` | 114 lines, 4 KB | Read-only copy of your installed Exodus into `install\` |
-| `tools/patch-copy.js` | 255 lines, 13 KB | Applies the small patches to the isolated copy |
+| `installer/ExodusTestSetup.cs` | 305 lines, 14 KB | Standalone installer (`ExodusTest-Setup.exe`) |
+| `installer/build.ps1` | 71 lines, 3 KB | Builds the standalone installer |
+| `tools/extract-copy.js` | 97 lines, 4 KB | Read-only copy of your installed Exodus into `install\` |
+| `tools/patch-copy.js` | 238 lines, 12 KB | Applies the small patches to the isolated copy |
+| `tools/verify-release.ps1` | 228 lines, 11 KB | Checks a setup exe + payload against this repo without running it |
 | `tools/*.ps1`, `tools/*.js` | small helpers | Shortcut, launch and QA/screenshot helpers |
 
 `sim-source/` is the canonical copy; `install/resources/app/` contains identical copies of these
@@ -236,6 +249,8 @@ debugging on `127.0.0.1:<port>` for testing. It is off unless you set it yoursel
 - [x] `sim-source/` files are byte-identical to the copies in `install/resources/app/`.
 - [x] `installer/release-manifest.json` hashes match the built release exe, payload zip and
       patched files.
+- [x] `tools/verify-release.ps1` passed all 14 checks against the rebuilt `v1.0.0` setup exe
+      (installed size/hash, payload hash, 801/801 byte-identical app files, source scans).
 - [x] Installer signature checked: `NotSigned` (see below).
 - [x] No code-signing certificate and no antivirus scan result are claimed. Windows Defender on
       the build machine was disabled (`AntivirusEnabled=False`), so **no AV scan was performed**.
@@ -284,7 +299,7 @@ compare its `resources\app` with `install/resources/app` in this repository.
 ## 9. If you don't trust prebuilt executables
 
 Use the **manual install from source** in the README:
-[Manual install from source (Node.js 22.12+ and npm)](README.md#-manual-install-from-source-nodejs-2212-and-npm).
+[Manual install from source (Node.js 22.12+ and npm)](README.md#manual-install-from-source-nodejs-2212-and-npm).
 
 In short: install Node.js 22.12+ and official Exodus Desktop 26.12.14, then run:
 

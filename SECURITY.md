@@ -75,7 +75,7 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
   install/launch test; Windows Defender on the build machine was disabled, so no antivirus scan
   was performed. Use VirusTotal or your own scanner if you want one.
 - **Prefer not to run prebuilt binaries?** Use the
-  [manual install from source](README.md#-manual-install-from-source-nodejs-2212-and-npm) with
+  [manual install from source](README.md#manual-install-from-source-nodejs-2212-and-npm) with
   Node.js 22.12+ and npm, or rebuild the installer yourself with `npm run installer`.
 
 ## Audit it yourself
