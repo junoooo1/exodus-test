@@ -1,0 +1,22 @@
+# Dependencies (restored with `npm install`)
+node_modules/
+
+# Generated isolated copy.
+# This folder is built locally from YOUR installed copy of Exodus and contains
+# proprietary third-party files plus a large executable. Never commit it.
+install/
+
+# Local logs / generated manifests
+*.log
+ISOLATED-COPY.json
+PATCHES.json
+
+# Local simulation data / backups
+simulation*.json
+*.bak
+*.bak-*
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

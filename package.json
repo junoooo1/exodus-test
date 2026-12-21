@@ -1,0 +1,17 @@
+{
+  "name": "exodus-test-builder",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Builds an isolated Exodus Test desktop installation from the real Exodus app. The original installation is read-only.",
+  "scripts": {
+    "extract": "node tools/extract-copy.js",
+    "patch": "node tools/patch-copy.js",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\create-shortcut.ps1",
+    "launch": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\launch.ps1",
+    "rebuild": "npm run extract && npm run patch && npm run shortcut",
+    "shortcut:remove": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\create-shortcut.ps1 -Remove"
+  },
+  "devDependencies": {
+    "@electron/asar": "^4.0.1"
+  }
+}
