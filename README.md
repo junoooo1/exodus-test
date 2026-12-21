@@ -607,14 +607,20 @@ Your original Exodus installation and real wallet data are not affected by any o
 
 ## 📝 Notes from the author
 
-- **Keep the original Exodus panel UI unchanged** — single-screen layout: New Transaction form, editable **Balances** panel, **Simulated Transactions** list, **Reset Demo**. No extra tabs, cash/keybind/overview/tool panels or “Add Money” sections.
-- **Restore the pre-panel “Add Transaction — Exodus” dialog** as the one overlay editor (Insert key).
-- **Remove leftover test transactions and pop-up messages** — no “Transaction added” toasts, no “Receiving…” / “Confirmed” notifications, no side toasts or receive sounds. Errors are still shown.
-- **Make USD Value functional without changing the panel UI** — typing dollars converts to the exact crypto amount with a live hint; typing an amount updates USD; live price ticks keep it in sync.
-- **Make it easy and separate for everyone** — standalone `ExodusTest-Setup.exe` needs no build steps, no Node.js and no Exodus installation; manual install via Node.js 22.12+ and npm remains available for anyone who wants to build and verify it themselves.
-- **Give everyone the full source and safety info** — complete project source, installer source, build scripts, full patched app source, hashes manifest, [REVIEW.md](REVIEW.md) and [SECURITY.md](SECURITY.md).
-- **Keep real Exodus and real wallet data untouched** — only the isolated `ExodusTest` app and its own profile are managed. Test data and test wallet keys were wiped before publishing.
-- **No personal data, seeds, keys, logs or RATs** — the standalone installer contains only the isolated simulation app, with no telemetry or downloader.
+Hi — thanks for stopping by. 👋
+
+Exodus Test started with a simple idea: a clean, separate sandbox where you can play with an Exodus-style wallet, build a demo portfolio, add simulated transactions and take screenshots — without ever putting real funds or your real wallet near it. This is the result: a small project made with AI assistance, a lot of testing, and more than a few late-night “okay, one more fix” moments.
+
+A few things worth remembering:
+
+- **Have fun with it, but keep it honest.** It's a simulation — great for demos, screenshots, learning and UI testing. Don't use it to trick anyone or pretend it's a real wallet.
+- **Your real wallet is yours alone.** Never enter a real seed phrase, recovery words or password into Exodus Test. Keep your actual crypto in the official Exodus app.
+- **Stay curious — check the code.** Everything is out in the open, installer and all, so you don't have to take my word for anything. If something looks off, read it, test it, or open an issue.
+- **Be safe out there.** There are people online who will happily sell you malware and call it a “tool”. Please don't buy or install RATs or random prebuilt executables — they can ruin lives. Download only from the official Releases page and verify the SHA-256.
+- **Rough edges happen.** This was built with AI help, so there may be bugs I haven't found yet. If you spot one, let me know — that's how it gets better.
+- **Be kind.** This is a free, unofficial hobby and learning project. If it made you smile, taught you something, or helped you check it yourself, that's already more than enough. ⭐
+
+Thanks for giving it a look — and please keep your real keys safe. 🔐
 
 ---
 
