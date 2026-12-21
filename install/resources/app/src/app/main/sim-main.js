@@ -38,25 +38,6 @@ let MARKET_CACHE_FILE;
 let HISTORY_CACHE_FILE;
 
 /* ------------------------------------------------------------------------- */
-/* Demo portfolio defaults                                                    */
-/* ------------------------------------------------------------------------- */
-
-// Raw Exodus asset names. ETH is split across Ethereum mainnet and Base so
-// both the combined "Total ETH balance" and every individual network page
-// show a real, non-zero balance. Combined ETH = 3.5 + 1.7 = 5.2 ETH.
-const DEFAULT_HOLDINGS = {
-  bitcoin: 0.18,
-  ethereum: 3.5,
-  basemainnet: 1.7,
-  solana: 45,
-  litecoin: 18,
-  dogecoin: 8000,
-  tetherusd: 1200,
-  usdc_avalanchec_185c8bd7: 900,
-  ripple: 2500
-};
-
-/* ------------------------------------------------------------------------- */
 /* Random realistic transaction ids / addresses                               */
 /* ------------------------------------------------------------------------- */
 
@@ -152,77 +133,15 @@ const roundAmount = n => {
   return Math.round(v * 1e8) / 1e8;
 };
 
-function defaultTransactions() {
-  const now = Date.now();
-  const D = 86400e3;
-  const ago = (days, hours) => new Date(now - days * D - (hours || 0) * 3600e3).toISOString();
-
-  const txs = [];
-  const add = (assetName, direction, amount, days, hours, note) => {
-    const from = randomAddress(assetName);
-    const to = randomAddress(assetName);
-    txs.push({
-      id: 'tx_' + randHex(10),
-      assetName,
-      direction,
-      amount,
-      date: ago(days, hours),
-      txId: randomTxId(assetName),
-      from,
-      to,
-      note: note || '',
-      status: 'simulated'
-    });
-  };
-
-  // bitcoin: 0.25 - 0.07 + 0.05 - 0.05 = 0.18
-  add('bitcoin', 'in', 0.25, 32, 4, 'Opening demo balance');
-  add('bitcoin', 'out', 0.07, 11, 2, 'Demo payment');
-  add('bitcoin', 'in', 0.05, 7, 6, 'Demo deposit');
-  add('bitcoin', 'out', 0.05, 2, 3, 'Demo payment');
-
-  // ethereum mainnet: 4.0 - 0.5 = 3.5
-  add('ethereum', 'in', 4.0, 38, 5, 'Opening demo balance');
-  add('ethereum', 'out', 0.5, 5, 8, 'Demo transfer');
-
-  // ethereum base: 2.0 - 0.3 = 1.7 (combined ETH = 5.2)
-  add('basemainnet', 'in', 2.0, 22, 3, 'Demo deposit (Base)');
-  add('basemainnet', 'out', 0.3, 2, 6, 'Demo transfer (Base)');
-
-  // solana: 60 - 15 = 45
-  add('solana', 'in', 60, 26, 2, 'Opening demo balance');
-  add('solana', 'out', 15, 3, 4, 'Demo payment');
-
-  // litecoin: 22 - 4 = 18
-  add('litecoin', 'in', 22, 19, 7, 'Demo deposit');
-  add('litecoin', 'out', 4, 6, 1, 'Demo payment');
-
-  // dogecoin: 10000 - 2000 = 8000
-  add('dogecoin', 'in', 10000, 15, 5, 'Demo deposit');
-  add('dogecoin', 'out', 2000, 1, 7, 'Demo tip');
-
-  // tether: 1500 - 300 = 1200
-  add('tetherusd', 'in', 1500, 10, 3, 'Demo deposit');
-  add('tetherusd', 'out', 300, 4, 5, 'Demo payment');
-
-  // usdc: 1000 - 100 = 900
-  add('usdc_avalanchec_185c8bd7', 'in', 1000, 12, 6, 'Demo deposit');
-  add('usdc_avalanchec_185c8bd7', 'out', 100, 2, 1, 'Demo payment');
-
-  // xrp: 3000 - 500 = 2500
-  add('ripple', 'in', 3000, 18, 9, 'Demo deposit');
-  add('ripple', 'out', 500, 8, 2, 'Demo payment');
-
-  return txs;
-}
-
 function defaultState() {
+  // Every fresh profile starts empty: all balances are zero and there are no
+  // simulated transactions. Use the Insert menu (or edit balances) to add your own.
   return {
     version: 2,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-    holdings: { ...DEFAULT_HOLDINGS },
-    transactions: defaultTransactions()
+    holdings: {},
+    transactions: []
   };
 }
 
@@ -297,8 +216,8 @@ function readState() {
     const parsed = JSON.parse(raw);
     const normalized = normalizeState(parsed);
     if (normalized) return normalized;
-    // v1 profile state (or corrupt state): migrate to a clean v2 demo state.
-    console.log('[Exodus Test] migrating simulation state to v2 defaults.');
+    // v1 profile state (or corrupt state): migrate to a clean zero v2 state.
+    console.log('[Exodus Test] migrating simulation state to clean v2 defaults.');
     const fresh = defaultState();
     writeState(fresh);
     return fresh;

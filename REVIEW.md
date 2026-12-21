@@ -14,7 +14,7 @@
 
 | Check | Where | What you should see |
 | --- | --- | --- |
-| Release hash | `Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256` | `40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692deb7cb7` (release `v1.0.0`) |
+| Release hash | `Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256` | `614814ae8048ef7889ba2405af2d2bb91f97e625837c9b3175a4645f6c68536c` (release `v1.0.0`) |
 | Installer source | `installer/ExodusTestSetup.cs` | Plain C# WinForms bootstrapper; no network code, no downloader |
 | Installer build | `installer/build.ps1` | Zips `install\` into `payload.zip`, compiles the C# with Windows' built-in `csc.exe` |
 | Simulation layer | `sim-source/src/app/main/sim-main.js` | Main-process state, isolation guard, network blocking, price APIs |
@@ -27,7 +27,7 @@ Quick hash check (PowerShell):
 
 ```powershell
 Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256 | Format-List
-(Get-Item .\ExodusTest-Setup.exe).Length   # 190591488 bytes for v1.0.0
+(Get-Item .\ExodusTest-Setup.exe).Length   # 190590976 bytes for v1.0.0
 ```
 
 If the hash or size does not match, **do not run it**. Download it again from the official
@@ -44,9 +44,9 @@ Exodus Test is built from three kinds of files:
 
 | File | Lines / size | Purpose |
 | --- | --- | --- |
-| `sim-source/src/app/main/sim-main.js` | ~1,739 lines, 64 KB | Main-process simulation layer |
-| `sim-source/src/static/sim/sim.js` | ~2,726 lines, 108 KB | Renderer UI + Native Redux store hydration |
-| `sim-source/src/static/sim/sim.css` | ~2,659 lines, 64 KB | Styles for the dialog/panel |
+| `sim-source/src/app/main/sim-main.js` | ~1,536 lines, 60 KB | Main-process simulation layer (fresh profiles start at zero) |
+| `sim-source/src/static/sim/sim.js` | ~2,538 lines, 106 KB | Renderer UI + Native Redux store hydration |
+| `sim-source/src/static/sim/sim.css` | ~2,604 lines, 63 KB | Styles for the dialog/panel |
 | `installer/ExodusTestSetup.cs` | 346 lines, 15 KB | Standalone installer (`ExodusTest-Setup.exe`) |
 | `installer/build.ps1` | 80 lines, 3 KB | Builds the standalone installer |
 | `tools/extract-copy.js` | 114 lines, 4 KB | Read-only copy of your installed Exodus into `install\` |
@@ -150,7 +150,7 @@ Patched file hashes (must match `installer/release-manifest.json` and `install/P
 src/app/main/index.js          92d90cbd4e32ec8bfd76b57b0083059f8bd2831b3c69b3a25d4011909d8dec0e
 src/static/exodus-prod.html    a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49
 package.json                   c424e3519a7676020ced55beafc5577f8f1baec922b5e3a797736a204ff04932
-src/app/main/sim-main.js       f374c48e00200bd51bd295b22e8e3f843878e322d2a55318ba493c0755ccf7d6
+src/app/main/sim-main.js       3e224b7db9d4e41096c4dff44c9ad3e2c735abb868776c6a3092dd82e8a1351c
 src/static/sim/sim.js          f169eb02267f1081a1fae8f8eb230a163c9c3b2479e4689cdce91098fae0bd80
 src/static/sim/sim.css         ce1a0085f169b3ab4d67de58a27fce5c58d77a1a2538c433cd4fa5eb75492886
 ```
@@ -224,6 +224,11 @@ debugging on `127.0.0.1:<port>` for testing. It is off unless you set it yoursel
 - [x] Launch test: installed `ExodusTest.exe` started with a separate test `--datadir`; the window
       titled **EXODUS 26.12.14** appeared (first-run “Funds at Risk / Back up your wallet” screen,
       which is the original Exodus welcome screen). Process stopped and test data removed.
+- [x] Zero-start test (rebuilt v1.0.0 asset): a brand-new `--datadir` started with 0 holdings and
+      0 transactions (`exodus-sim/simulation.json`: `"holdings": {}`, `"transactions": []`), and
+      pressing **Insert** opened the Add Transaction / Balances panel. The example screenshots in
+      `docs/screenshots/` were taken from a separate seeded test profile, which was deleted
+      afterwards. The rebuilt `v1.0.0` release asset replaced the earlier build in place.
 - [x] Original `%APPDATA%\exodus` and `%LOCALAPPDATA%\exodus` untouched throughout.
 - [x] Repository/app source scanned for personal paths, tokens, keys, seed files, logs, `.bak`
       leftovers and test profiles: none found. (Expected matches are normal minified crypto code
@@ -271,7 +276,7 @@ $asm.GetManifestResourceNames()
 If you want to extract the payload yourself: use a tool such as 7-Zip or a small .NET/Python
 script to dump the `payload.zip` resource, check its SHA-256 against
 `embedded_payload_zip_sha256` in `installer/release-manifest.json`
-(`9356fc912b7629b85703fae2faa87a14aa4a933d8623129821af9d09566cb4eb` for v1.0.0), unzip it, and
+(`039d7bdc3c97a1dbec4254bd0a2ebe292dfc7c848649038b7707816336dc3b93` for v1.0.0), unzip it, and
 compare its `resources\app` with `install/resources/app` in this repository.
 
 ---

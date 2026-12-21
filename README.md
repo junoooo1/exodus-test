@@ -14,7 +14,16 @@ Simulation only · No real wallet · No real funds · No real transactions
 
 ### ⬇️ [Download ExodusTest-Setup.exe](https://github.com/junoooo1/exodus-test/releases/latest) &nbsp;·&nbsp; 🔎 [Review the source](REVIEW.md) &nbsp;·&nbsp; 🛡️ [Security](SECURITY.md)
 
+### ⌨️ Press <kbd>Insert</kbd> to open the menu &nbsp;·&nbsp; 🧹 Fresh profiles start at $0.00 with 0 transactions
+
 </div>
+
+---
+
+> [!TIP]
+> **The menu key is `Insert`.** Press **Insert** anywhere in Exodus Test to open the **Add Transaction — Exodus** panel — new transaction form, editable **Balances** and **Simulated Transactions**. Press **Esc** or **×** to close it.
+>
+> **Every fresh profile starts at zero:** `$0.00`, no holdings and no simulated transactions. Use the panel to add your own example balances and transactions.
 
 ---
 
@@ -86,20 +95,21 @@ Or build your own installer from the same source: `npm run installer` → `dist\
 ## 📖 Table of contents
 
 1. [What is this?](#-what-is-this)
-2. [Features](#-features)
-3. [How it works](#-how-it-works)
-4. [Repository layout](#-repository-layout)
-5. [Requirements](#-requirements)
-6. [Quick start — standalone installer](#-quick-start--standalone-installer)
-7. [Manual install from source (Node.js 22.12+ and npm)](#-manual-install-from-source-nodejs-2212-and-npm)
-8. [How to use](#-how-to-use)
-9. [Where your data is stored](#-where-your-data-is-stored)
-10. [Security & “No RATs”](#-security--no-rats)
-11. [Audit the source yourself](#-audit-the-source-yourself)
-12. [Uninstall](#-uninstall)
-13. [Troubleshooting](#-troubleshooting)
-14. [Notes from the author](#-notes-from-the-author)
-15. [Credits & disclaimer](#-credits--disclaimer)
+2. [Screenshots](#-screenshots)
+3. [Features](#-features)
+4. [How it works](#-how-it-works)
+5. [Repository layout](#-repository-layout)
+6. [Requirements](#-requirements)
+7. [Quick start — standalone installer](#-quick-start--standalone-installer)
+8. [Manual install from source (Node.js 22.12+ and npm)](#-manual-install-from-source-nodejs-2212-and-npm)
+9. [How to use](#-how-to-use)
+10. [Where your data is stored](#-where-your-data-is-stored)
+11. [Security & “No RATs”](#-security--no-rats)
+12. [Audit the source yourself](#-audit-the-source-yourself)
+13. [Uninstall](#-uninstall)
+14. [Troubleshooting](#-troubleshooting)
+15. [Notes from the author](#-notes-from-the-author)
+16. [Credits & disclaimer](#-credits--disclaimer)
 
 ---
 
@@ -118,6 +128,50 @@ Or build your own installer from the same source: `npm run installer` → `dist\
 | Source is public? | ✅ Yes — full installer + app source | ✅ Yes — everything |
 
 It was built against **Exodus Desktop 26.12.14** on Windows. Other Exodus versions will probably need updated patch hooks and are **not** supported out of the box.
+
+---
+
+## 📸 Screenshots
+
+Real screenshots of **Exodus Test** running on Windows. They show the **example panel** (opened with **Insert**) and the **“money”** — a fake portfolio, fake balances and simulated transactions.
+
+> [!NOTE]
+> The first four screenshots use a **seeded example profile** (made-up balances and transactions, created only for these pictures) so there is something to look at. A fresh profile always starts at **$0.00 with 0 transactions** — see the last two screenshots.
+
+### 🏠 The “money” — example portfolio
+
+![Exodus Test home dashboard with a fake $35,301.65 total across 7 assets](docs/screenshots/dashboard.png)
+
+*🏠 **Home** — example simulated portfolio: fake total balance and asset chart (prices are live).*
+
+![Exodus Test wallet view showing example balances for Bitcoin, Ethereum, Solana and other assets](docs/screenshots/wallet.png)
+
+*💼 **Wallet** — example holdings per asset (e.g. 0.42 simulated BTC) with simulated fiat values.*
+
+### ⌨️ The example panel — press `Insert`
+
+![The Add Transaction — Exodus panel with the New Transaction form and editable Balances](docs/screenshots/add-transaction-panel.png)
+
+*🧾 **Press `Insert`** — the panel opens over the wallet with **New Transaction** and editable **Balances**.*
+
+![Simulated Transactions list with example Received and Sent entries, USD values, Edit and Delete buttons](docs/screenshots/simulated-transactions.png)
+
+*📜 **Scroll down in the panel** — **Apply Balances** and the **Simulated Transactions** list (example entries).*
+
+### 🧹 What a fresh profile looks like — zero start
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/screenshots/fresh-zero-balances.png" alt="Fresh Exodus Test profile with every balance set to 0">
+<p align="center"><sub>🧹 Fresh profile — all balances start at <strong>0</strong></sub></p>
+</td>
+<td width="50%" valign="top">
+<img src="docs/screenshots/fresh-zero-transactions.png" alt="Fresh Exodus Test profile showing 0 transactions and the empty-state message">
+<p align="center"><sub>🧹 Fresh profile — <strong>0 transactions</strong>, nothing pre-filled</sub></p>
+</td>
+</tr>
+</table>
 
 ---
 
@@ -157,9 +211,10 @@ It was built against **Exodus Desktop 26.12.14** on Windows. Other Exodus versio
 - No success/info toasts, no “Receiving…”, “Confirmed” or side notifications, no notification sounds.
 - Only real error messages are shown.
 
-### 🧪 Demo portfolio + Reset
-- Fresh state loads a demo portfolio (BTC 0.18, ETH 3.5, Base ETH 1.7, SOL 45, LTC 18, DOGE 8,000, USDT 1,200, USDC 900, XRP 2,500) with matching demo transactions.
-- **Reset Demo** wipes simulated balances/transactions and restores it.
+### 🧹 Always starts at zero
+- Every fresh profile starts empty: **$0.00**, no holdings, no simulated transactions — nothing is pre-filled.
+- Press **Insert** to add your own transactions and edit balances to build any example portfolio you like.
+- **Reset Demo** wipes all simulated balances and transactions back to zero whenever you want a clean slate.
 
 </td>
 </tr>
@@ -232,6 +287,8 @@ exodus-test/
 │  ├─ create-shortcut.ps1         # desktop shortcut "Exodus Test"
 │  ├─ launch.ps1                  # launches with the isolated --datadir
 │  └─ ...                         # QA/screenshot helpers
+├─ docs/
+│  └─ screenshots/                # screenshots shown in this README
 ├─ package.json                   # npm scripts
 ├─ README.md                      # this file
 ├─ REVIEW.md                      # step-by-step source/safety review guide
@@ -295,8 +352,8 @@ ExodusTest-Setup.exe
 | Release `v1.0.0` | |
 | --- | --- |
 | **File** | `ExodusTest-Setup.exe` |
-| **Size** | `190,591,488` bytes (about 181.8 MB) |
-| **SHA-256** | `40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692deb7cb7` |
+| **Size** | `190,590,976` bytes (about 181.8 MB) |
+| **SHA-256** | `614814ae8048ef7889ba2405af2d2bb91f97e625837c9b3175a4645f6c68536c` |
 | **Bundled base** | Exodus Desktop 26.12.14 + Exodus Test patches |
 
 > [!CAUTION]
@@ -311,7 +368,7 @@ Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
 (Get-Item .\ExodusTest-Setup.exe).Length
 ```
 
-The hash must match `40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692deb7cb7` and the size must be `190591488`. The current values are also in the release notes and `installer/release-manifest.json`.
+The hash must match `614814ae8048ef7889ba2405af2d2bb91f97e625837c9b3175a4645f6c68536c` and the size must be `190590976`. The current values are also in the release notes and `installer/release-manifest.json`.
 
 > [!NOTE]
 > **Windows SmartScreen / “Windows protected your PC”:** the installer is **not code-signed** (no paid certificate), so Windows may warn. Click **More info → Run anyway** only if you downloaded it from the official release page and the SHA-256 matches. If you'd rather not trust a prebuilt executable, use the [manual source install](#-manual-install-from-source-nodejs-2212-and-npm).
@@ -323,6 +380,7 @@ The hash must match `40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692de
 3. Click **Install & Launch** and wait up to a minute.
 4. Exodus Test starts and shortcuts named **Exodus Test** appear on your **Desktop** and **Start Menu**.
 5. First launch may show the original Exodus “Funds at Risk / Back up your wallet” screen — click **Continue without a backup** / skip. **Never enter a real seed phrase or recovery words.**
+6. **Press `Insert` to open the menu** (the Add Transaction / Balances / Simulated Transactions panel). Your fresh profile starts at **$0.00 with 0 transactions**.
 
 ### What the installer does — and doesn't do
 
@@ -411,15 +469,18 @@ That runs `installer\build.ps1`, compresses `install\` into `installer\.build\pa
 
 ## 🎮 How to use
 
-1. **Open the editor** — press **Insert** anywhere in the app (when not typing in an input). The **Add Transaction — Exodus** dialog opens over the wallet.
+> [!IMPORTANT]
+> **Keyboard shortcut: press `Insert` to open the menu/panel.** Press **Esc** (or **×**, **Cancel**, or click the dark backdrop) to close it. Fresh profiles start at **$0.00 — 0 assets, 0 transactions**.
+
+1. **Press `Insert` to open the panel** — works anywhere in the app when you're not typing in an input. The **Add Transaction — Exodus** panel opens over the wallet with the New Transaction form, editable **Balances**, and **Simulated Transactions**.
 2. **Add a transaction**
    - Pick **Asset** and **Type** (Incoming / Outgoing).
    - Type an **Amount** in crypto, **or type dollars in USD Value** — the crypto amount is filled in automatically using the live price. The hint line shows the live price, simulated balance and current conversion.
    - Adjust **Date**, **Transaction ID** (or press **Regenerate**), **From** and **To** if you like.
    - Press **Save Transaction** (or **Cancel** / **Esc** to discard).
 3. **Edit or delete** — use **Edit** / **Delete** on any row in **Simulated Transactions**. Incoming transactions show as pending for ~60 seconds before confirming; balances are credited immediately.
-4. **Edit balances** — change values in the **Balances** panel and press **Apply Balances**.
-5. **Start over** — press **Reset Demo** to wipe all simulated balances and transactions.
+4. **Edit balances** — change values in the **Balances** panel and press **Apply Balances**. Totals, fiat values, tabs and charts update immediately.
+5. **Start over** — press **Reset Demo** to wipe all simulated balances and transactions back to zero.
 6. **Simulated Send** — the wallet's native **Send** flow works visually; confirming a send is intercepted and recorded as a simulated outgoing transaction (no network broadcast).
 7. **Charts** — live prices and candles feed the native price chart.
 
@@ -443,7 +504,8 @@ That runs `installer\build.ps1`, compresses `install\` into `installer\.build\pa
 
 - The **original** Exodus wallet remains in `%APPDATA%\exodus` and is never opened by Exodus Test.
 - The standalone installer does not need or touch `%LOCALAPPDATA%\exodus`.
-- Back up or delete `simulation.json` whenever you want a fresh start. **Reset Demo** does the same inside the app.
+- **Fresh profiles start at zero:** a new `simulation.json` has no holdings and no transactions (`$0.00`). Press **Insert** to add your own.
+- Delete `simulation.json` (with the app closed) whenever you want to start from zero again, or press **Reset Demo** inside the panel.
 
 ---
 

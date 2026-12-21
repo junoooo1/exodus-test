@@ -62,9 +62,9 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 
   ```powershell
   Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
-  # 40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692deb7cb7
+  # 614814ae8048ef7889ba2405af2d2bb91f97e625837c9b3175a4645f6c68536c
   (Get-Item .\ExodusTest-Setup.exe).Length
-  # 190591488 bytes
+  # 190590976 bytes
   ```
 
   The current hashes/sizes are also in the release notes and
