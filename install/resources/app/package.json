@@ -1,0 +1,8 @@
+{
+  "name": "exodus",
+  "productName": "Exodus Test",
+  "version": "26.12.14",
+  "description": "Isolated Exodus desktop simulation. No real wallet, no network, no real transactions.",
+  "homepage": "http://www.exodus.com",
+  "main": "src/app/main/index.js"
+}

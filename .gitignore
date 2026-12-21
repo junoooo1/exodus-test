@@ -1,15 +1,23 @@
 # Dependencies (restored with `npm install`)
 node_modules/
 
-# Generated isolated copy.
-# This folder is built locally from YOUR installed copy of Exodus and contains
-# proprietary third-party files plus a large executable. Never commit it.
-install/
+# Generated isolated copy runtime.
+# Only the patched application source (install/resources/app) is tracked so the
+# standalone installer's app code can be reviewed line by line. The large
+# Electron runtime binaries (ExodusTest.exe, DLLs, paks, etc.) stay local and
+# are never committed to git.
+install/*
+!install/resources/
+install/resources/*
+!install/resources/app/
 
-# Local logs / generated manifests
+# Local logs / generated manifests / build artifacts
 *.log
 ISOLATED-COPY.json
 PATCHES.json
+dist/
+installer/.build/
+*.zip
 
 # Local simulation data / backups
 simulation*.json

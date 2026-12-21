@@ -1,0 +1,50 @@
+{
+  "name": "Exodus Test",
+  "version": "1.0.0",
+  "release_tag": "v1.0.0",
+  "asset": "ExodusTest-Setup.exe",
+  "asset_size_bytes": 190591488,
+  "asset_sha256": "40ac64018a948cfe0137db26cd32efdc921aa01d86c3b8c4ed3ddf692deb7cb7",
+  "embedded_payload_zip_size_bytes": 190213683,
+  "embedded_payload_zip_sha256": "9356fc912b7629b85703fae2faa87a14aa4a933d8623129821af9d09566cb4eb",
+  "base_application": "Exodus Desktop 26.12.14 (official Windows installation)",
+  "base_app_asar_sha256": "99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df",
+  "installer_source": "installer/ExodusTestSetup.cs",
+  "installer_build_script": "installer/build.ps1",
+  "compiler": "csc.exe from .NET Framework 4.x (C# 5)",
+  "full_app_source": "install/resources/app",
+  "patches": {
+    "patched_files": {
+      "src/app/main/index.js": {
+        "sha256": "92d90cbd4e32ec8bfd76b57b0083059f8bd2831b3c69b3a25d4011909d8dec0e",
+        "change": "prepends sim-main.js require"
+      },
+      "src/static/exodus-prod.html": {
+        "sha256": "a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49",
+        "change": "loads sim.css and sim.js"
+      },
+      "package.json": {
+        "sha256": "c424e3519a7676020ced55beafc5577f8f1baec922b5e3a797736a204ff04932",
+        "change": "renames product to Exodus Test"
+      }
+    },
+    "added_files": [
+      "src/app/main/sim-main.js",
+      "src/static/sim/sim.css",
+      "src/static/sim/sim.js"
+    ]
+  },
+  "installer_behavior": [
+    "Extracts the embedded payload to %LOCALAPPDATA%\\Programs\\ExodusTest (or /dir=<path>)",
+    "Creates Exodus Test shortcuts on the Desktop and Start Menu pointing at ExodusTest.exe with the isolated --datadir",
+    "Creates %LOCALAPPDATA%\\ExodusTest\\userData for simulation data",
+    "Launches ExodusTest.exe with --datadir=\"%LOCALAPPDATA%\\ExodusTest\\userData\" unless /nolaunch is passed"
+  ],
+  "verification": {
+    "standalone_silent_install_tested": true,
+    "standalone_launch_tested": true,
+    "real_exodus_data_untouched": true,
+    "authenticode": "NotSigned",
+    "note": "The setup executable is unsigned, so Windows SmartScreen may warn. Verify the SHA-256 above and review the source in this repository before running."
+  }
+}
