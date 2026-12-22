@@ -8,9 +8,17 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 
 **Fresh profiles always start at $0.00** with no holdings and no simulated transactions.
 
-[Download `ExodusTest-Setup.exe`](https://github.com/junoooo1/exodus-test/releases/latest) · [Screenshots](#screenshots) · [Is this a RAT?](#is-this-a-rat) · [Review guide](REVIEW.md) · [Security notes](SECURITY.md)
+[Download `ExodusTest-Setup.exe`](https://github.com/junoooo1/exodus-test/releases/latest) ? [Screenshots](#screenshots) ? [What's new](#whats-new) ? [Is this a RAT?](#is-this-a-rat) ? [Review guide](REVIEW.md) ? [Security notes](SECURITY.md) ? [Changelog](CHANGELOG.md)
 
 ---
+
+## What's new (v1.1.0)
+
+- **Add Money receive feedback fixed:** immediate buys and scheduled/auto-executed buys now play the receive sound and show a Bought notification (respecting the notification toggles), and Studio shows the completion message when a scheduled buy executes.
+- **Simulation Studio admin-panel polish:** the Insert panel got a cleaner admin-style layout (KPI header, structured tabs/cards, clearer controls) while keeping Exodus Test branding and existing features.
+- **Notification copy clarified:** Studio now explains that incoming receives and Add Money/Buy completions can trigger sound/toast; sent transactions stay silent.
+
+See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ## Read this first
 
@@ -69,13 +77,13 @@ You don't need Node.js, Git, build tools or an existing Exodus install for this 
    (Get-Item .\ExodusTest-Setup.exe).Length
    ```
 
-   Release `v1.0.0`:
+   Latest release (`v1.1.0`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-Setup.exe` |
-   | Size | `190,590,976` bytes (~181.8 MB) |
-   | SHA-256 | `614814ae8048ef7889ba2405af2d2bb91f97e625837c9b3175a4645f6c68536c` |
+   | Size | `190,697,472` bytes (~181.9 MB) |
+   | SHA-256 | `34f200e7023c6fe46d05334fcc9a75205bd08e195361156b483b08a3579fd95d` |
 
    The same values are in the release notes and `installer/release-manifest.json`. If they don't match, don't run the file.
 3. Run it and click **Install & Launch**. You need about 450 MB of free disk space and no admin rights. The app installs to `%LOCALAPPDATA%\Programs\ExodusTest`, with **Exodus Test** shortcuts on your Desktop and Start Menu.
