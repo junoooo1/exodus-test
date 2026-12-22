@@ -94,34 +94,72 @@ function randomTxId(assetName) {
   }
 }
 
-function randomAddress(assetName) {
+// Deterministic character picker used when an address must be stable across
+// reloads (e.g. migrating old provider labels to a random wallet address).
+function seededPicker(seed) {
+  let block = null;
+  let pos = 0;
+  let counter = 0;
+  const nextByte = () => {
+    if (!block || pos >= block.length) {
+      block = crypto.createHash('sha256').update(String(seed) + ':' + (counter++)).digest();
+      pos = 0;
+    }
+    return block[pos++];
+  };
+  return (alphabet, length) => {
+    let out = '';
+    for (let i = 0; i < length; i++) out += alphabet[nextByte() % alphabet.length];
+    return out;
+  };
+}
+
+function randomAddress(assetName, seed) {
+  const hasSeed = seed !== undefined && seed !== null && seed !== '';
+  const pick = hasSeed ? seededPicker('address:' + assetName + ':' + seed) : randFrom;
   switch (chainKind(assetName)) {
     case 'evm':
-      return '0x' + randHex(20);
+      return '0x' + pick(HEX, 40);
     case 'bitcoin':
-      return 'bc1q' + randFrom(B32, 38);
+      return 'bc1q' + pick(B32, 38);
     case 'litecoin':
-      return 'ltc1q' + randFrom(B32, 38);
+      return 'ltc1q' + pick(B32, 38);
     case 'dogecoin':
-      return 'D' + randFrom(B58, 33);
+      return 'D' + pick(B58, 33);
     case 'solana':
-      return randFrom(B58, 44);
+      return pick(B58, 44);
     case 'ripple':
-      return 'r' + randFrom(B58, 33);
+      return 'r' + pick(B58, 33);
     case 'cardano':
-      return 'addr1q' + randFrom('abcdefghijklmnopqrstuvwxyz0123456789', 52);
+      return 'addr1q' + pick('abcdefghijklmnopqrstuvwxyz0123456789', 52);
     case 'cosmos':
-      return 'cosmos1' + randFrom(B32, 38);
+      return 'cosmos1' + pick(B32, 38);
     case 'polkadot':
-      return '1' + randFrom(B58, 46);
+      return '1' + pick(B58, 46);
     case 'tron':
-      return 'T' + randFrom(B58, 33);
+      return 'T' + pick(B58, 33);
     default:
-      return randHex(32);
+      return pick(HEX, 32);
   }
 }
 
+// Old buys used a provider label as the sender ("Exodus Buy" / "Exodus Pay").
+// Buys should look like they came from a random wallet instead.
+function isProviderFromLabel(value) {
+  const s = String(value || '').trim();
+  return /^exodus\s+(buy|pay|purchase|sell)\b/i.test(s) || /^moonpay\b/i.test(s);
+}
+
 const PENDING_RECEIVE_MS = 60e3;
+const MAX_SCHEDULED_BUYS = 200;
+const MAX_SCHEDULE_DELAY_MS = 30 * 24 * 60 * 60 * 1000;
+
+function stripSimulatedLabel(value) {
+  return String(value == null ? '' : value)
+    .replace(/\s*\(\s*simulated\s*\)\s*/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 /* ------------------------------------------------------------------------- */
 /* Simulation state (v2)                                                      */
@@ -136,12 +174,17 @@ const roundAmount = n => {
 function defaultState() {
   // Every fresh profile starts empty: all balances are zero and there are no
   // simulated transactions. Use the Insert menu (or edit balances) to add your own.
+  const nowIso = new Date().toISOString();
   return {
     version: 2,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    walletCreatedAt: nowIso,
     holdings: {},
-    transactions: []
+    staking: {},
+    stakingEvents: [],
+    transactions: [],
+    scheduledBuys: []
   };
 }
 
@@ -157,35 +200,128 @@ function normalizeDate(v) {
 }
 
 function normalizeState(parsed) {
-  if (!parsed || parsed.version !== 2 || typeof parsed.holdings !== 'object' || !Array.isArray(parsed.transactions)) {
+  if (!parsed || parsed.version !== 2 || !parsed.holdings || typeof parsed.holdings !== 'object' || !Array.isArray(parsed.transactions)) {
     return null;
   }
   const holdings = {};
-  for (const [name, value] of Object.entries(parsed.holdings)) {
+  for (const [name, value] of Object.entries(parsed.holdings || {})) {
     const key = normalizeAssetName(name);
     const n = Number(value);
     if (key && Number.isFinite(n) && n >= 0) holdings[key] = roundAmount(n);
   }
-  const transactions = [];
   const nowMs = Date.now();
+  // Staking positions (simulated): { staked, rewards, apy, since, lastAccrual }.
+  // Missing/invalid blocks are simply dropped so older backups keep loading.
+  const staking = {};
+  if (parsed.staking && typeof parsed.staking === 'object' && !Array.isArray(parsed.staking)) {
+    for (const [name, pos] of Object.entries(parsed.staking)) {
+      const key = normalizeAssetName(name);
+      if (!key || !pos || typeof pos !== 'object') continue;
+      const staked = Number(pos.staked);
+      if (!Number.isFinite(staked) || staked <= 0) continue;
+      const apyRaw = Number(pos.apy);
+      const apy = Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? apyRaw : 0;
+      const rewardsRaw = Number(pos.rewards);
+      const rewards = Number.isFinite(rewardsRaw) && rewardsRaw > 0 ? roundAmount(rewardsRaw) : 0;
+      let sinceMs = new Date(pos.since).getTime();
+      if (!Number.isFinite(sinceMs)) sinceMs = nowMs;
+      let lastMs = new Date(pos.lastAccrual).getTime();
+      if (!Number.isFinite(lastMs)) lastMs = nowMs;
+      if (lastMs > nowMs) lastMs = nowMs;
+      staking[key] = {
+        staked: roundAmount(staked),
+        rewards,
+        apy: roundAmount(apy),
+        since: new Date(sinceMs).toISOString(),
+        lastAccrual: new Date(lastMs).toISOString()
+      };
+    }
+  }
+  // Staking activity log (simulated): one entry per stake/unstake/reward
+  // event. Kept separately from state.transactions so the Studio transactions
+  // list only shows transfers, buys, swaps and reward claims; these drive the
+  // native Exodus History staking rows. Older backups without it load empty.
+  const stakingEvents = [];
+  if (Array.isArray(parsed.stakingEvents)) {
+    for (const ev of parsed.stakingEvents) {
+      if (stakingEvents.length >= 5000) break;
+      if (!ev || typeof ev !== 'object') continue;
+      const assetName = normalizeAssetName(ev.assetName);
+      const kind = ev.kind === 'stake' || ev.kind === 'unstake' || ev.kind === 'reward' ? ev.kind : '';
+      const amount = Number(ev.amount);
+      if (!assetName || !kind || !Number.isFinite(amount) || amount <= 0 || amount > 1e15) continue;
+      const out = {
+        id: typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 80) : 'se_' + randHex(10),
+        assetName,
+        kind,
+        amount: roundAmount(amount),
+        date: normalizeDate(ev.date),
+        txId: typeof ev.txId === 'string' && ev.txId ? ev.txId.slice(0, 160) : randomTxId(assetName)
+      };
+      if (typeof ev.address === 'string' && ev.address) out.address = stripSimulatedLabel(ev.address).slice(0, 160);
+      const apyRaw = Number(ev.apy);
+      if (Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000) out.apy = roundAmount(apyRaw);
+      const rewardsRaw = Number(ev.rewardsClaimed);
+      if (Number.isFinite(rewardsRaw) && rewardsRaw > 0) out.rewardsClaimed = roundAmount(rewardsRaw);
+      stakingEvents.push(out);
+    }
+  }
+  const transactions = [];
   for (const t of parsed.transactions) {
     if (!t || typeof t !== 'object') continue;
     const assetName = normalizeAssetName(t.assetName);
     const amount = Number(t.amount);
     if (!assetName || !Number.isFinite(amount) || amount <= 0) continue;
     const status = t.status === 'pending' ? 'pending' : (t.status === 'confirmed' ? 'confirmed' : 'simulated');
+    const txId = typeof t.txId === 'string' && t.txId ? t.txId.slice(0, 160) : randomTxId(assetName);
+    const rawFrom = typeof t.from === 'string' ? stripSimulatedLabel(t.from).slice(0, 160) : '';
+    // Buys must look like they came from a random wallet, never a provider
+    // label ("Exodus Buy" / "Exodus Pay"). Stable per transaction via txId.
+    const fromLabel = !rawFrom || isProviderFromLabel(rawFrom);
     const tx = {
       id: typeof t.id === 'string' && t.id ? t.id : 'tx_' + randHex(10),
       assetName,
       direction: t.direction === 'out' ? 'out' : 'in',
       amount: roundAmount(amount),
       date: normalizeDate(t.date),
-      txId: typeof t.txId === 'string' && t.txId ? t.txId.slice(0, 160) : randomTxId(assetName),
-      from: typeof t.from === 'string' && t.from ? t.from.slice(0, 160) : randomAddress(assetName),
-      to: typeof t.to === 'string' && t.to ? t.to.slice(0, 160) : randomAddress(assetName),
-      note: typeof t.note === 'string' ? t.note.slice(0, 200) : '',
+      txId,
+      from: fromLabel ? randomAddress(assetName, txId) : rawFrom,
+      to: typeof t.to === 'string' && t.to ? stripSimulatedLabel(t.to).slice(0, 160) || randomAddress(assetName) : randomAddress(assetName),
+      note: typeof t.note === 'string' ? stripSimulatedLabel(t.note).slice(0, 200) : '',
       status
     };
+    if (t.kind === 'buy' && status !== 'pending') tx.kind = 'buy';
+    else if (t.kind === 'sell' && status !== 'pending') tx.kind = 'sell';
+    else if (t.kind === 'swap' && status !== 'pending') {
+      const fromAsset = normalizeAssetName(t.swapFromAsset);
+      const fromAmount = Number(t.swapFromAmount);
+      if (fromAsset && fromAsset !== assetName && Number.isFinite(fromAmount) && fromAmount > 0) {
+        tx.kind = 'swap';
+        tx.swapFromAsset = fromAsset;
+        tx.swapFromAmount = roundAmount(fromAmount);
+        const swapUsd = Number(t.swapUsd);
+        if (Number.isFinite(swapUsd) && swapUsd >= 0) tx.swapUsd = Math.round(swapUsd * 100) / 100;
+      }
+    } else if (t.kind === 'reward' && status !== 'pending') {
+      tx.kind = 'reward';
+      const rApy = Number(t.apy);
+      if (Number.isFinite(rApy) && rApy >= 0 && rApy <= 1000) tx.apy = roundAmount(rApy);
+    }
+    // Native Buy & Sell (onramp) metadata. Only meaningful on confirmed
+    // buy/sell transactions; older backups without these fields are unchanged.
+    if (t.source === 'onramp' && (tx.kind === 'buy' || tx.kind === 'sell') && status !== 'pending') {
+      tx.source = 'onramp';
+      tx.provider = (typeof t.provider === 'string' && t.provider ? t.provider : 'moonpay').slice(0, 32);
+      tx.paymentMethodType = (typeof t.paymentMethodType === 'string' && t.paymentMethodType ? t.paymentMethodType : 'card').slice(0, 32);
+      if (typeof t.orderId === 'string' && t.orderId) tx.orderId = t.orderId.slice(0, 120);
+      const fiatAmount = Number(t.fiatAmount);
+      if (Number.isFinite(fiatAmount) && fiatAmount > 0) tx.fiatAmount = Math.round(fiatAmount * 100) / 100;
+      tx.fiatAsset = 'USD';
+      const price = Number(t.price);
+      if (Number.isFinite(price) && price > 0) tx.price = price;
+      const fee = Number(t.fee);
+      if (Number.isFinite(fee) && fee >= 0) tx.fee = Math.round(fee * 100) / 100;
+    }
     if (status === 'pending') {
       tx.appliedDelta = Number.isFinite(Number(t.appliedDelta)) ? roundAmount(Number(t.appliedDelta)) : 0;
       let confirmAt = new Date(t.confirmAt).getTime();
@@ -201,12 +337,46 @@ function normalizeState(parsed) {
     }
     transactions.push(tx);
   }
+  // Scheduled (delayed) buys waiting to execute. Older backups load with none.
+  const scheduledBuys = [];
+  if (Array.isArray(parsed.scheduledBuys)) {
+    for (const sb of parsed.scheduledBuys) {
+      if (scheduledBuys.length >= MAX_SCHEDULED_BUYS) break;
+      if (!sb || typeof sb !== 'object') continue;
+      const assetName = normalizeAssetName(sb.assetName);
+      const usd = Math.round((Number(sb.usd) || 0) * 100) / 100;
+      const units = roundAmount(sb.units);
+      const price = Number(sb.price);
+      const createdMs = new Date(sb.createdAt).getTime();
+      const dueMs = new Date(sb.dueAt).getTime();
+      if (!assetName || !(usd > 0) || !(units > 0) || !Number.isFinite(createdMs) || !Number.isFinite(dueMs)) continue;
+      scheduledBuys.push({
+        id: typeof sb.id === 'string' && sb.id ? sb.id.slice(0, 80) : 'sb_' + randHex(8),
+        assetName,
+        usd,
+        units,
+        price: Number.isFinite(price) && price > 0 ? price : 0,
+        createdAt: new Date(createdMs).toISOString(),
+        dueAt: new Date(dueMs).toISOString()
+      });
+    }
+  }
+  const createdFallback = typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString();
+  let walletCreatedAt = createdFallback;
+  if (parsed.walletCreatedAt !== undefined) {
+    const wcMs = new Date(parsed.walletCreatedAt).getTime();
+    if (Number.isFinite(wcMs)) walletCreatedAt = new Date(wcMs).toISOString();
+  }
   return {
     version: 2,
-    createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+    createdAt: createdFallback,
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    walletCreatedAt,
     holdings,
-    transactions
+    staking,
+    stakingEvents,
+    transactions,
+    scheduledBuys
   };
 }
 
@@ -840,7 +1010,7 @@ function loadHistoryCache() {
     if (!TICKER_SET.has(sym) || !h || typeof h !== 'object') continue;
     const minutely = parseSeries(h.minutely, 320);
     const hourly = parseSeries(h.hourly, 220);
-    const daily = parseSeries(h.daily, 400);
+    const daily = parseSeries(h.daily, 5000);
     if (!minutely.length && !hourly.length && !daily.length) continue;
     const real = h.real !== undefined ? !!h.real : true;
     const entry = {
@@ -861,8 +1031,10 @@ function loadHistoryCache() {
   }
 }
 
-async function fetchKlines(pair, interval, limit) {
-  const url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}`;
+async function fetchKlines(pair, interval, limit, startTime, endTime) {
+  let url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}`;
+  if (Number.isFinite(Number(startTime))) url += '&startTime=' + Math.floor(Number(startTime));
+  if (Number.isFinite(Number(endTime))) url += '&endTime=' + Math.floor(Number(endTime));
   const rows = await httpGetJson(url, 9000);
   if (!Array.isArray(rows)) throw new Error('Invalid kline response');
   const out = [];
@@ -875,8 +1047,201 @@ async function fetchKlines(pair, interval, limit) {
   return out;
 }
 
-async function fetchKlinesSafe(pair, interval, limit) {
-  try { return await fetchKlines(pair, interval, limit); } catch (err) { return []; }
+async function fetchKlinesSafe(pair, interval, limit, startTime, endTime) {
+  try { return await fetchKlines(pair, interval, limit, startTime, endTime); } catch (err) { return []; }
+}
+
+// Merge daily series (open-time ms -> close price), newer values win on
+// duplicate timestamps, sorted oldest -> newest.
+function mergeDailySeries(existing, fresh) {
+  const byT = new Map();
+  for (const list of [existing, fresh]) {
+    if (!Array.isArray(list)) continue;
+    for (const pt of list) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const t = Number(pt[0]);
+      const p = Number(pt[1]);
+      if (Number.isFinite(t) && Number.isFinite(p) && p > 0) byT.set(t, [t, p]);
+    }
+  }
+  return Array.from(byT.values()).sort((a, b) => a[0] - b[0]);
+}
+
+// Extend an entry's daily series backwards to targetStartMs with a
+// deterministic synthetic walk anchored to the oldest real candle. Prices
+// drift slightly lower the further back you go, with plausible volatility.
+function extendDailyBackwardSynthetic(entry, ticker, targetStartMs) {
+  if (!entry) return false;
+  if (!Array.isArray(entry.daily) || !entry.daily.length) return false;
+  const daily = entry.daily.slice().sort((a, b) => a[0] - b[0]);
+  const oldest = daily[0];
+  const oldestT = Number(oldest[0]);
+  if (!Number.isFinite(oldestT)) return false;
+  if (oldestT <= targetStartMs + DAY_MS * 0.5) return false;
+  const anchorPrice = Number(oldest[1]);
+  if (!(anchorPrice > 0)) return false;
+  const rnd = mulberry32(stableHash(String(ticker) + ':backfill'));
+  const minP = anchorPrice * 0.015;
+  const maxP = anchorPrice * 30;
+  const out = [];
+  let t = Math.floor(oldestT / DAY_MS) * DAY_MS - DAY_MS;
+  let price = anchorPrice;
+  let guard = 0;
+  while (t >= targetStartMs && guard < 6500) {
+    guard++;
+    const g = (rnd() + rnd() + rnd() + rnd() - 2) * 1.7320508;
+    const dailyLog = 0.00045 + 0.030 * g;
+    price *= Math.exp(-dailyLog);
+    if (!Number.isFinite(price) || price <= 0) price = anchorPrice;
+    if (price < minP) price = minP * (1 + rnd() * 0.12);
+    if (price > maxP) price = maxP * (1 - rnd() * 0.12);
+    out.push([t, Number(price.toPrecision(10))]);
+    t -= DAY_MS;
+  }
+  if (!out.length) return false;
+  out.reverse();
+  entry.daily = out.concat(daily);
+  return true;
+}
+
+// Daily close price nearest at-or-before timeMs (timestamps are UTC midnights).
+function historyDailyPriceAt(entry, timeMs) {
+  const daily = entry && Array.isArray(entry.daily) ? entry.daily : null;
+  if (!daily || !daily.length) return null;
+  const cutoff = Number(timeMs) + 12 * HOUR_MS;
+  let lo = 0;
+  let hi = daily.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (Number(daily[mid][0]) <= cutoff) { best = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  if (best < 0) best = 0;
+  const p = Number(daily[best][1]);
+  return Number.isFinite(p) && p > 0 ? p : null;
+}
+
+function historyPriceForTicker(ticker, timeMs, fallback) {
+  const t = String(ticker || '').trim().toUpperCase();
+  if (t) {
+    if (!lastHistory) lastHistory = { fetchedAt: 0, bySymbol: {} };
+    if (!lastHistory.bySymbol) lastHistory.bySymbol = {};
+    let entry = lastHistory.bySymbol[t];
+    if (!entry && lastMarket && lastMarket.prices && lastMarket.prices[t] && Number(lastMarket.prices[t].price) > 0) {
+      entry = makeSyntheticEntry(t, lastMarket.prices[t].price, lastMarket.prices[t].change24);
+      lastHistory.bySymbol[t] = entry;
+    }
+    const p = historyDailyPriceAt(entry, timeMs);
+    if (p > 0) return p;
+  }
+  const fb = Number(fallback);
+  if (Number.isFinite(fb) && fb > 0) return fb;
+  if (t && lastMarket && lastMarket.prices && lastMarket.prices[t] && Number(lastMarket.prices[t].price) > 0) {
+    return Number(lastMarket.prices[t].price);
+  }
+  return 1;
+}
+
+// Page Binance 1d klines backwards (1000 days per call) for a real-history
+// ticker until the requested start date is covered (or pages run out).
+async function fetchOlderDaily(ticker, pair, targetStartMs) {
+  const by = lastHistory && lastHistory.bySymbol ? lastHistory.bySymbol : null;
+  const entry = by ? by[ticker] : null;
+  if (!entry || !entry.real || !pair) return false;
+  let daily = Array.isArray(entry.daily) ? entry.daily.slice() : [];
+  const times = daily.map(p => Number(p[0])).filter(Number.isFinite);
+  if (!times.length) return false;
+  let earliest = Math.min.apply(null, times);
+  let changed = false;
+  const maxPages = 14;
+  for (let page = 0; page < maxPages && earliest > targetStartMs; page++) {
+    const rows = await fetchKlinesSafe(pair, '1d', 1000, undefined, Math.max(0, earliest - 1));
+    if (!rows.length) break;
+    let oldestRow = Infinity;
+    for (const r of rows) if (r[0] < oldestRow) oldestRow = r[0];
+    if (!Number.isFinite(oldestRow) || oldestRow >= earliest) break;
+    daily = mergeDailySeries(daily, rows);
+    earliest = oldestRow;
+    changed = true;
+  }
+  if (changed) entry.daily = daily;
+  return changed;
+}
+
+let historyDepthChain = Promise.resolve();
+
+// Guarantee that daily price history exists back to (createdAt - 4 days) for
+// the requested tickers, so the native portfolio chart can price an old
+// wallet. Real tickers page real klines; everything else gets a deterministic
+// synthetic backward extension. Serialized so concurrent calls don't race.
+function ensureHistoryDepth(createdMs, tickers) {
+  const run = async () => {
+    const created = Number(createdMs);
+    if (!Number.isFinite(created) || created <= 0) return { ok: false, error: 'Invalid creation date.' };
+    const targetStartMs = Math.floor((created - 4 * DAY_MS) / DAY_MS) * DAY_MS;
+    if (!lastHistory) lastHistory = { fetchedAt: 0, bySymbol: {} };
+    if (!lastHistory.bySymbol) lastHistory.bySymbol = {};
+    const by = lastHistory.bySymbol;
+    if (lastMarket) ensureHistoryCoverage(false);
+    const symbols = Object.assign({}, DEFAULT_BINANCE_SYMBOLS, (lastMarket && lastMarket.binanceSymbols) || {});
+    const wanted = [];
+    const seen = new Set();
+    const rawList = Array.isArray(tickers) ? tickers : [];
+    for (const raw of rawList) {
+      if (raw == null) continue;
+      let sym = String(raw).trim().toUpperCase();
+      if (!sym) continue;
+      if (HISTORY_ALIASES[sym]) sym = HISTORY_ALIASES[sym];
+      if (sym === 'MATIC') sym = 'POL';
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      wanted.push(sym);
+    }
+    for (const sym of wanted) {
+      if (by[sym]) continue;
+      const m = lastMarket && lastMarket.prices ? lastMarket.prices[sym] : null;
+      if (m && Number(m.price) > 0) {
+        by[sym] = makeSyntheticEntry(sym, Number(m.price), m.change24);
+      }
+    }
+    let changed = false;
+    let paged = 0;
+    for (const sym of wanted) {
+      const entry = by[sym];
+      if (!entry) continue;
+      const pair = symbols[sym];
+      if (entry.real && pair) {
+        try {
+          if (await fetchOlderDaily(sym, pair, targetStartMs)) { changed = true; paged++; }
+        } catch (err) { /* kline history is best-effort */ }
+      }
+      const daily = Array.isArray(entry.daily) ? entry.daily : [];
+      const dTimes = daily.map(p => Number(p[0])).filter(Number.isFinite);
+      const oldest = dTimes.length ? Math.min.apply(null, dTimes) : Infinity;
+      if (!(oldest <= targetStartMs + DAY_MS * 0.5)) {
+        if (extendDailyBackwardSynthetic(entry, sym, targetStartMs)) {
+          entry.updatedAt = Date.now();
+          changed = true;
+        }
+      }
+    }
+    if (applyHistoryAliases(by)) changed = true;
+    if (changed) {
+      lastHistory.fetchedAt = Date.now();
+      writeJsonFile(HISTORY_CACHE_FILE, lastHistory);
+      broadcast('sim:v2:history', { history: lastHistory });
+    }
+    return {
+      ok: true,
+      changed,
+      paged,
+      tickers: wanted,
+      from: new Date(targetStartMs).toISOString()
+    };
+  };
+  const next = historyDepthChain.then(run, run);
+  historyDepthChain = next.catch(() => {});
+  return next;
 }
 
 function invertSeries(series) {
@@ -1098,7 +1463,17 @@ function ensureHistoryCoverage(refreshSynthetic) {
       const moved = !(oldPrice > 0) || Math.abs(Number(m.price) - oldPrice) / oldPrice > 0.01;
       const stale = !(Number(cur.updatedAt) > 0) || now - Number(cur.updatedAt) > 5 * 60e3;
       if (moved || stale) {
-        by[ticker] = makeSyntheticEntry(ticker, m.price, m.change24);
+        const syn = makeSyntheticEntry(ticker, m.price, m.change24);
+        // Keep any older synthetic backfill (from wallet-age chart depth) so
+        // refreshing the recent 370 days never truncates an old chart.
+        if (Array.isArray(cur.daily) && cur.daily.length) {
+          const firstT = Number(syn.daily[0] && syn.daily[0][0]);
+          if (Number.isFinite(firstT)) {
+            const older = cur.daily.filter(pt => Array.isArray(pt) && Number(pt[0]) < firstT - DAY_MS * 0.5);
+            if (older.length) syn.daily = mergeDailySeries(older, syn.daily);
+          }
+        }
+        by[ticker] = syn;
         changed = true;
       }
     }
@@ -1144,10 +1519,14 @@ async function upgradeHistoryTicker(ticker, pair) {
     ? makeSyntheticEntry(ticker, marketEntry.price, marketEntry.change24)
     : null;
   const base = prev || syn;
+  // Merge fresh 1d candles with any older daily history already stored
+  // (e.g. a synthetic backfill to the wallet creation date).
+  const prevDaily = prev && Array.isArray(prev.daily) ? prev.daily : [];
+  const mergedDaily = d.length >= 30 ? mergeDailySeries(prevDaily, d) : (base.daily || (syn && syn.daily) || []);
   by[ticker] = {
-    minutely: m.length >= 12 ? m : (base.minutely || syn.minutely),
-    hourly: h.length >= 24 ? h : (base.hourly || syn.hourly),
-    daily: d.length >= 30 ? d : (base.daily || syn.daily),
+    minutely: m.length >= 12 ? m : (base.minutely || (syn && syn.minutely)),
+    hourly: h.length >= 24 ? h : (base.hourly || (syn && syn.hourly)),
+    daily: mergedDaily,
     real: true,
     synthetic: false,
     updatedAt: Date.now()
@@ -1315,13 +1694,354 @@ function schedulePendingTimer() {
   }, Math.min(delay, 2147483640));
 }
 
+/* ---- Delayed (scheduled) buys ------------------------------------------- */
+
+let scheduledBuyTimer = null;
+
+function executeDueScheduledBuys() {
+  let state;
+  try { state = readState(); } catch (err) { return false; }
+  if (!Array.isArray(state.scheduledBuys) || !state.scheduledBuys.length) return false;
+  const nowMs = Date.now();
+  const due = [];
+  const keep = [];
+  for (const sb of state.scheduledBuys) {
+    const dueMs = new Date(sb && sb.dueAt).getTime();
+    if (Number.isFinite(dueMs) && dueMs <= nowMs) due.push(sb);
+    else keep.push(sb);
+  }
+  if (!due.length) return false;
+  due.sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime());
+  const executed = [];
+  for (const sb of due) {
+    const assetName = normalizeAssetName(sb.assetName);
+    const units = roundAmount(sb.units);
+    const usd = Math.round((Number(sb.usd) || 0) * 100) / 100;
+    if (!assetName || !(units > 0) || !(usd > 0)) continue;
+    const dueMs = new Date(sb.dueAt).getTime();
+    const iso = new Date(Number.isFinite(dueMs) ? dueMs : nowMs).toISOString();
+    const tx = {
+      id: 'tx_' + randHex(10),
+      assetName,
+      direction: 'in',
+      kind: 'buy',
+      amount: units,
+      appliedDelta: units,
+      date: iso,
+      txId: randomTxId(assetName),
+      from: randomAddress(assetName),
+      to: randomAddress(assetName),
+      note: 'Bought for $' + usd.toFixed(2),
+      status: 'confirmed',
+      confirmedAt: iso
+    };
+    attachOnrampFields(tx, {
+      source: 'onramp',
+      provider: 'moonpay',
+      paymentMethodType: 'card',
+      orderId: 'sim_' + randHex(12),
+      fiatAmount: usd,
+      price: Number(sb.price) > 0 ? Number(sb.price) : undefined
+    });
+    state.transactions.push(tx);
+    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + units);
+    executed.push({ assetName, units, usd });
+  }
+  state.scheduledBuys = keep;
+  writeState(state);
+  broadcast('sim:v2:state', { state, scheduledExecuted: executed });
+  return true;
+}
+
+function scheduleScheduledBuysTimer() {
+  if (scheduledBuyTimer) {
+    clearTimeout(scheduledBuyTimer);
+    scheduledBuyTimer = null;
+  }
+  let state;
+  try { state = readState(); } catch (err) { return; }
+  if (!Array.isArray(state.scheduledBuys) || !state.scheduledBuys.length) return;
+  const nowMs = Date.now();
+  let earliest = Infinity;
+  for (const sb of state.scheduledBuys) {
+    const dueMs = new Date(sb && sb.dueAt).getTime();
+    if (Number.isFinite(dueMs) && dueMs < earliest) earliest = dueMs;
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(40, earliest - nowMs + 40);
+  scheduledBuyTimer = setTimeout(() => {
+    scheduledBuyTimer = null;
+    try {
+      executeDueScheduledBuys();
+    } catch (err) {
+      console.error('[Exodus Test] scheduled buy execution failed:', errMsg(err));
+    }
+    scheduleScheduledBuysTimer();
+  }, Math.min(delay, 2147483640));
+}
+
 function cleanTxFields(tx, payload, assetName) {
   if (payload.date !== undefined) tx.date = normalizeDate(payload.date);
-  if (payload.note !== undefined) tx.note = String(payload.note || '').slice(0, 200);
-  if (payload.from !== undefined) tx.from = String(payload.from || '').slice(0, 160).trim() || randomAddress(assetName);
-  if (payload.to !== undefined) tx.to = String(payload.to || '').slice(0, 160).trim() || randomAddress(assetName);
+  if (payload.note !== undefined) tx.note = stripSimulatedLabel(String(payload.note || '')).slice(0, 200);
+  if (payload.from !== undefined) {
+    const fromVal = stripSimulatedLabel(String(payload.from || '')).slice(0, 160);
+    tx.from = (!fromVal || isProviderFromLabel(fromVal)) ? randomAddress(assetName) : fromVal;
+  }
+  if (payload.to !== undefined) tx.to = stripSimulatedLabel(String(payload.to || '')).slice(0, 160) || randomAddress(assetName);
   if (payload.txId !== undefined) tx.txId = String(payload.txId || '').slice(0, 160).trim() || randomTxId(assetName);
   return tx;
+}
+
+// Copy optional native Buy & Sell order metadata onto a simulated buy/sell
+// transaction. Everything is normalized to USD so the native FiatOrder History
+// and the Studio always agree.
+function attachOnrampFields(tx, payload) {
+  const input = payload || {};
+  if (input.source !== 'onramp') return tx;
+  tx.source = 'onramp';
+  tx.provider = String(input.provider || 'moonpay').slice(0, 32).trim() || 'moonpay';
+  tx.paymentMethodType = String(input.paymentMethodType || input.paymentMethod || 'card').slice(0, 32).trim() || 'card';
+  const orderId = String(input.orderId || '').slice(0, 120).trim();
+  if (orderId) tx.orderId = orderId;
+  const fiatAmount = Math.round((Number(input.fiatAmount) || 0) * 100) / 100;
+  if (Number.isFinite(fiatAmount) && fiatAmount > 0) tx.fiatAmount = fiatAmount;
+  tx.fiatAsset = 'USD';
+  const price = Number(input.price);
+  if (Number.isFinite(price) && price > 0) tx.price = price;
+  const fee = Number(input.fee);
+  if (Number.isFinite(fee) && fee >= 0) tx.fee = Math.round(fee * 100) / 100;
+  return tx;
+}
+
+function stripOnrampFields(tx) {
+  delete tx.source;
+  delete tx.provider;
+  delete tx.paymentMethodType;
+  delete tx.orderId;
+  delete tx.fiatAmount;
+  delete tx.fiatAsset;
+  delete tx.price;
+  delete tx.fee;
+  return tx;
+}
+
+// Staking rewards accrue continuously (simulated): staked * apy/100 * elapsed / year.
+const STAKE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+
+function accrueStaking(state, nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (!state.staking || typeof state.staking !== 'object' || Array.isArray(state.staking)) {
+    state.staking = {};
+    return 0;
+  }
+  let changed = 0;
+  for (const pos of Object.values(state.staking)) {
+    if (!pos || typeof pos !== 'object') continue;
+    const apy = Number(pos.apy);
+    const staked = Number(pos.staked);
+    if (!(apy > 0) || !(staked > 0)) {
+      pos.lastAccrual = new Date(now).toISOString();
+      continue;
+    }
+    const last = new Date(pos.lastAccrual).getTime();
+    if (!Number.isFinite(last)) {
+      pos.lastAccrual = new Date(now).toISOString();
+      continue;
+    }
+    const elapsed = now - last;
+    if (!(elapsed > 0)) continue;
+    const gain = staked * (apy / 100) * (elapsed / STAKE_YEAR_MS);
+    if (!(gain > 0)) continue;
+    const before = Number(pos.rewards) || 0;
+    const after = roundAmount(before + gain);
+    // Only advance lastAccrual when the 8-decimal reward balance actually
+    // moved, so very small positions keep accruing instead of rounding to zero.
+    if (after > before) {
+      pos.rewards = after;
+      pos.lastAccrual = new Date(now).toISOString();
+      changed++;
+    }
+  }
+  return changed;
+}
+
+/* ---- Wallet age / fake history helpers ---------------------------------- */
+
+const ASSET_TICKER_FALLBACK = {
+  bitcoin: 'BTC', ethereum: 'ETH', ripple: 'XRP', solana: 'SOL', litecoin: 'LTC', dogecoin: 'DOGE',
+  cardano: 'ADA', cosmos: 'ATOM', polkadot: 'DOT', tronmainnet: 'TRX', binancecoin: 'BNB',
+  polygon: 'POL', matic: 'POL', avalanchec: 'AVAX', tetherusd: 'USDT', 'usdt_matic': 'USDT',
+  usdcoin: 'USDC', bitcoincash: 'BCH', algorand: 'ALGO', stellar: 'XLM', vechain: 'VET',
+  filecoin: 'FIL', chainlink: 'LINK', uniswap: 'UNI', aave: 'AAVE', maker: 'MKR', shiba: 'SHIB',
+  hedera: 'HBAR', ethereumclassic: 'ETC', bitcoin_cash: 'BCH', bitcoin_sv: 'BSV',
+  internetcomputer: 'ICP', aptos: 'APT', injective: 'INJ', kava: 'KAVA', tezos: 'XTZ',
+  optimism: 'OP', arbitrum: 'ARB', sui: 'SUI', ton: 'TON', near: 'NEAR', polkadot: 'DOT',
+  binancecoin_bsc: 'BNB', avalanche: 'AVAX', 'avax_c': 'AVAX'
+};
+
+function normalizeTickerSym(v) {
+  let s = String(v || '').trim().toUpperCase();
+  if (!s) return '';
+  const compact = s.replace(/\s+/g, '');
+  if (HISTORY_ALIASES[compact]) return HISTORY_ALIASES[compact];
+  if (compact === 'MATIC') return 'POL';
+  if (!/^[A-Z0-9._-]{1,20}$/.test(s)) return '';
+  return s;
+}
+
+function fallbackTickerForAsset(assetName) {
+  const raw = String(assetName || '').trim().toLowerCase();
+  if (ASSET_TICKER_FALLBACK[raw]) return ASSET_TICKER_FALLBACK[raw];
+  const up = raw.toUpperCase();
+  if (TICKER_SET.has(up)) return HISTORY_ALIASES[up] || (up === 'MATIC' ? 'POL' : up);
+  // Try the first alphanumeric token (e.g. "usdt_matic" -> USDT)
+  const head = raw.split(/[_\s-]+/)[0].toUpperCase();
+  if (head && TICKER_SET.has(head)) return HISTORY_ALIASES[head] || (head === 'MATIC' ? 'POL' : head);
+  return up.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'BTC';
+}
+
+/* ---- Fake-history timeline helpers -------------------------------------- */
+
+// Fake-history density: several transactions in every month, with extra
+// activity across the most recent 12 months. The count input acts as a
+// minimum; the generator always raises it to meet this monthly floor.
+const HISTORY_MIN_PER_MONTH = 7;      // older months
+const HISTORY_RECENT_PER_MONTH = 10;  // last 12 months
+const HISTORY_MAX_EVENTS = 3000;
+const HISTORY_RECENT_MONTHS = 12;
+
+// Split [startMs, endMs] into calendar-month buckets (UTC). The first and
+// last buckets may be partial months.
+function buildHistoryPeriods(startMs, endMs) {
+  const out = [];
+  let cur = startMs;
+  let guard = 0;
+  while (cur < endMs && guard < 2400) {
+    guard++;
+    const d = new Date(cur);
+    let next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0, 0);
+    if (!(next > cur)) next = cur + 28 * DAY_MS;
+    const segEnd = Math.min(endMs, next);
+    out.push({ start: cur, end: segEnd });
+    cur = segEnd;
+  }
+  if (!out.length) out.push({ start: startMs, end: Math.max(startMs + 1000, endMs) });
+  return out;
+}
+
+// Minimum total events needed for ~7 per older month and ~10 per recent month.
+function historyMinTotal(periods) {
+  const n = periods.length;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    total += i >= n - HISTORY_RECENT_MONTHS ? HISTORY_RECENT_PER_MONTH : HISTORY_MIN_PER_MONTH;
+  }
+  return total;
+}
+
+// Distribute `totalEvents` across the month buckets proportionally: recent
+// months weigh 10, older months weigh 7. Sums exactly to totalEvents. If a
+// very old wallet hits the event cap, every month still gets at least a few
+// transactions (base share plus weighted remainder when proportion would drop
+// below 4 in the oldest months).
+function allocateHistoryCounts(periods, totalEvents) {
+  const n = periods.length;
+  const counts = new Array(n).fill(0);
+  if (!n || !(totalEvents > 0)) return counts;
+  const total = Math.max(0, Math.round(totalEvents));
+  const weights = [];
+  let wsum = 0;
+  for (let i = 0; i < n; i++) {
+    const w = i >= n - HISTORY_RECENT_MONTHS ? HISTORY_RECENT_PER_MONTH : HISTORY_MIN_PER_MONTH;
+    weights.push(w);
+    wsum += w;
+  }
+  if (total * 3 >= wsum * 2) {
+    const fracs = [];
+    let assigned = 0;
+    for (let i = 0; i < n; i++) {
+      const raw = (total * weights[i]) / wsum;
+      const fl = Math.floor(raw);
+      counts[i] = fl;
+      assigned += fl;
+      fracs.push({ i, frac: raw - fl, w: weights[i] });
+    }
+    fracs.sort((a, b) => (b.frac - a.frac) || (b.w - a.w) || (b.i - a.i));
+    let k = 0;
+    while (assigned < total && fracs.length) {
+      counts[fracs[k % fracs.length].i]++;
+      assigned++;
+      k++;
+    }
+    return counts;
+  }
+  const base = Math.floor(total / n);
+  let assigned = 0;
+  for (let i = 0; i < n; i++) {
+    counts[i] = base;
+    assigned += base;
+  }
+  let rem = total - assigned;
+  const order = weights
+    .map((w, i) => ({ i, frac: (rem * w) / wsum - Math.floor((rem * w) / wsum), w }))
+    .sort((a, b) => (b.frac - a.frac) || (b.w - a.w) || (a.i - b.i));
+  let k = 0;
+  while (rem > 0 && order.length) {
+    counts[order[k % order.length].i]++;
+    rem--;
+    k++;
+  }
+  return counts;
+}
+
+// Generate `n` sorted timestamps inside [pStart, pEnd] (one month bucket).
+// Transactions are clustered onto active days (~1.6 per active day) so
+// several land in the same week while every month still has multiple days
+// with activity.
+function generatePeriodTimestamps(pStart, pEnd, n, rnd) {
+  const out = [];
+  if (!(n > 0)) return out;
+  const sp = Math.max(1000, pEnd - pStart);
+  if (n === 1) {
+    out.push(Math.round(pStart + sp * (0.08 + 0.84 * rnd())));
+    return out;
+  }
+  if (sp <= 3 * DAY_MS) {
+    for (let i = 0; i < n; i++) out.push(Math.round(pStart + sp * ((i + 0.1 + 0.8 * rnd()) / n)));
+    out.sort((a, b) => a - b);
+    return out;
+  }
+  const dayCount = Math.max(1, Math.min(n, Math.round(n / 1.6)));
+  const firstDay = Math.floor(pStart / DAY_MS) * DAY_MS;
+  const lastDay = Math.floor(pEnd / DAY_MS) * DAY_MS;
+  const daySlots = Math.max(1, Math.round((lastDay - firstDay) / DAY_MS) + 1);
+  const days = [];
+  for (let i = 0; i < dayCount; i++) {
+    // The first active day sits right at the start of the month; for the
+    // oldest month that lines the first transaction up with wallet creation.
+    const slot = i === 0
+      ? (0.01 + 0.08 * rnd()) / dayCount
+      : (i + 0.2 + 0.6 * rnd()) / dayCount;
+    let idx = Math.floor(Math.max(0, Math.min(1, slot)) * daySlots);
+    if (idx >= daySlots) idx = daySlots - 1;
+    const day = firstDay + idx * DAY_MS;
+    days.push(Math.max(firstDay, Math.min(lastDay, day)));
+  }
+  days.sort((a, b) => a - b);
+  const per = new Array(days.length).fill(1);
+  for (let i = days.length; i < n; i++) per[Math.floor(rnd() * days.length)]++;
+  for (let d = 0; d < days.length; d++) {
+    for (let k = 0; k < per[d]; k++) {
+      let t = days[d] + Math.floor((0.06 + 0.88 * rnd()) * DAY_MS);
+      if (t < pStart) t = pStart + Math.floor(rnd() * Math.min(DAY_MS, sp));
+      if (t > pEnd) t = pEnd - Math.floor(rnd() * Math.min(12 * HOUR_MS, Math.max(1000, sp / 10)));
+      if (t < pStart) t = pStart;
+      if (t > pEnd) t = pEnd;
+      out.push(Math.round(t));
+    }
+  }
+  out.sort((a, b) => a - b);
+  return out;
 }
 
 const actions = {
@@ -1345,7 +2065,8 @@ const actions = {
     const isIncoming = direction === 'in';
     const nowMs = Date.now();
     const heldDelta = isIncoming ? amount : -Math.min(amount, current);
-    const from = String(input.from || '').trim() || randomAddress(assetName);
+    const rawFrom = stripSimulatedLabel(String(input.from || '').trim());
+    const from = (!rawFrom || isProviderFromLabel(rawFrom)) ? randomAddress(assetName) : rawFrom.slice(0, 160);
     const to = String(input.to || '').trim() || randomAddress(assetName);
     const tx = cleanTxFields({
       id: 'tx_' + randHex(10),
@@ -1371,11 +2092,295 @@ const actions = {
     return { ok: true, state, transaction: tx };
   },
 
+  // Add Money (USD -> coin): instantly credit the bought coin and log a
+  // confirmed "Bought" transaction. Simulation only, no real purchase.
+  buyAsset(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName) return { ok: false, error: 'Select an asset.' };
+    const usd = roundAmount(input.usd);
+    if (!Number.isFinite(usd) || usd <= 0) return { ok: false, error: 'Enter a USD amount greater than zero.' };
+    if (usd > 1e12) return { ok: false, error: 'That USD amount is too large.' };
+    const units = Number(input.units);
+    const amount = roundAmount(units);
+    if (!Number.isFinite(units) || !(amount > 0)) return { ok: false, error: 'That USD amount buys too little of this coin.' };
+    if (units > 1e15) return { ok: false, error: 'That coin amount is too large.' };
+    const nowMs = Date.now();
+    const tx = {
+      id: 'tx_' + randHex(10),
+      assetName,
+      direction: 'in',
+      kind: 'buy',
+      amount,
+      appliedDelta: amount,
+      date: normalizeDate(input.date || nowMs),
+      txId: randomTxId(assetName),
+      from: randomAddress(assetName),
+      to: randomAddress(assetName),
+      note: String(input.note || '').slice(0, 200) || ('Bought for $' + usd.toFixed(2)),
+      status: 'confirmed'
+    };
+    let confirmedAt = new Date(nowMs).toISOString();
+    tx.confirmedAt = confirmedAt;
+    attachOnrampFields(tx, input);
+    state.transactions.push(tx);
+    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + amount);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, transaction: tx };
+  },
+
+  // Sell Crypto (native Buy & Sell): remove the sold coin from holdings, credit
+  // the net USD proceeds to cash_usd, and log a confirmed "sell" transaction.
+  // Simulation only, no real sale.
+  sellAsset(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName || assetName === 'cash_usd') return { ok: false, error: 'Select an asset.' };
+    const usd = Math.round((Number(input.usd) || 0) * 100) / 100;
+    if (!Number.isFinite(usd) || usd <= 0) return { ok: false, error: 'Enter a USD amount greater than zero.' };
+    if (usd > 1e12) return { ok: false, error: 'That USD amount is too large.' };
+    const units = Number(input.units);
+    const amount = roundAmount(units);
+    if (!Number.isFinite(units) || !(amount > 0)) return { ok: false, error: 'That coin amount is too small.' };
+    if (units > 1e15) return { ok: false, error: 'That coin amount is too large.' };
+    const available = state.holdings[assetName] || 0;
+    if (amount > available + 1e-9) return { ok: false, error: 'Insufficient balance for this sale.' };
+    const debit = roundAmount(Math.min(amount, available));
+    if (!(debit > 0)) return { ok: false, error: 'Insufficient balance for this sale.' };
+    const nowMs = Date.now();
+    const iso = new Date(nowMs).toISOString();
+    const tx = {
+      id: 'tx_' + randHex(10),
+      assetName,
+      direction: 'out',
+      kind: 'sell',
+      amount: debit,
+      appliedDelta: -debit,
+      date: normalizeDate(input.date || nowMs),
+      txId: randomTxId(assetName),
+      from: randomAddress(assetName),
+      to: 'Exodus Sell',
+      note: String(input.note || '').slice(0, 200) || ('Sold for $' + usd.toFixed(2)),
+      status: 'confirmed',
+      confirmedAt: iso
+    };
+    attachOnrampFields(tx, input);
+    state.holdings[assetName] = Math.max(0, roundAmount(available - debit));
+    state.holdings.cash_usd = roundAmount((state.holdings.cash_usd || 0) + usd);
+    state.transactions.push(tx);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, transaction: tx };
+  },
+
+  // Swap: exchange one simulated holding for another at the renderer's live
+  // quote. Logs a single confirmed "swap" transaction carrying both legs so
+  // deleting it can reverse the exchange exactly.
+  swapAssets(payload) {
+    const input = payload || {};
+    const state = readState();
+    const fromAsset = normalizeAssetName(input.fromAsset);
+    const toAsset = normalizeAssetName(input.toAsset);
+    if (!fromAsset || !toAsset) return { ok: false, error: 'Select both assets to swap.' };
+    if (fromAsset === toAsset) return { ok: false, error: 'Choose two different assets to swap.' };
+    const fromAmount = roundAmount(input.fromAmount);
+    if (!Number.isFinite(fromAmount) || fromAmount <= 0) return { ok: false, error: 'Enter an amount greater than zero.' };
+    if (fromAmount > 1e15) return { ok: false, error: 'That swap amount is too large.' };
+    const available = state.holdings[fromAsset] || 0;
+    if (fromAmount > available + 1e-9) return { ok: false, error: 'Insufficient balance for this swap.' };
+    const toAmount = roundAmount(input.toAmount);
+    if (!Number.isFinite(toAmount) || toAmount <= 0) return { ok: false, error: 'That swap amount is too small.' };
+    if (toAmount > 1e15) return { ok: false, error: 'That swap output is too large.' };
+    const nowMs = Date.now();
+    const swapUsdRaw = Number(input.swapUsd);
+    const swapUsd = Number.isFinite(swapUsdRaw) && swapUsdRaw >= 0 ? Math.round(swapUsdRaw * 100) / 100 : 0;
+    const fromLabel = String(input.fromLabel || fromAsset).slice(0, 40);
+    const toLabel = String(input.toLabel || toAsset).slice(0, 40);
+    const tx = {
+      id: 'tx_' + randHex(10),
+      assetName: toAsset,
+      direction: 'in',
+      kind: 'swap',
+      amount: toAmount,
+      appliedDelta: toAmount,
+      swapFromAsset: fromAsset,
+      swapFromAmount: fromAmount,
+      swapUsd,
+      date: normalizeDate(input.date || nowMs),
+      txId: randomTxId(toAsset),
+      from: ('Swap \u2014 ' + fromLabel).slice(0, 160),
+      to: randomAddress(toAsset),
+      note: String(input.note || ('Swapped ' + fromLabel + ' \u2192 ' + toLabel)).slice(0, 200),
+      status: 'confirmed',
+      confirmedAt: new Date(nowMs).toISOString()
+    };
+    state.holdings[fromAsset] = Math.max(0, roundAmount(available - fromAmount));
+    state.holdings[toAsset] = roundAmount((state.holdings[toAsset] || 0) + toAmount);
+    state.transactions.push(tx);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, transaction: tx };
+  },
+
+  // Staking (simulated): move coins from the spendable holding into a staking
+  // position. Rewards accrue continuously at the given APY until claimed or
+  // unstaked. No network, no validator, purely local JSON.
+  stake(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName) return { ok: false, error: 'Select an asset to stake.' };
+    const amount = roundAmount(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0) return { ok: false, error: 'Enter an amount greater than zero.' };
+    if (amount > 1e15) return { ok: false, error: 'That staking amount is too large.' };
+    const apyRaw = Number(input.apy);
+    if (!Number.isFinite(apyRaw) || apyRaw <= 0 || apyRaw > 1000) return { ok: false, error: 'Staking is not available for this asset.' };
+    const apy = roundAmount(apyRaw);
+    const available = state.holdings[assetName] || 0;
+    if (amount > available + 1e-9) return { ok: false, error: 'Insufficient balance to stake that amount.' };
+    const nowMs = Date.now();
+    accrueStaking(state, nowMs);
+    state.holdings[assetName] = Math.max(0, roundAmount(available - amount));
+    const existing = state.staking[assetName];
+    const iso = new Date(nowMs).toISOString();
+    if (existing && existing.staked > 0) {
+      existing.staked = roundAmount(existing.staked + amount);
+      existing.apy = apy;
+      if (!existing.since) existing.since = iso;
+      if (!existing.lastAccrual) existing.lastAccrual = iso;
+      if (state.holdings[assetName] === 0) delete state.holdings[assetName];
+    } else {
+      state.staking[assetName] = { staked: amount, rewards: 0, apy, since: iso, lastAccrual: iso };
+      if (state.holdings[assetName] === 0) delete state.holdings[assetName];
+    }
+    if (!Array.isArray(state.stakingEvents)) state.stakingEvents = [];
+    state.stakingEvents.push({
+      id: 'se_' + randHex(10),
+      assetName,
+      kind: 'stake',
+      amount: roundAmount(amount),
+      apy,
+      date: iso,
+      txId: randomTxId(assetName),
+      address: randomAddress(assetName)
+    });
+    if (state.stakingEvents.length > 5000) state.stakingEvents = state.stakingEvents.slice(-5000);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, position: state.staking[assetName] };
+  },
+
+  unstake(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName) return { ok: false, error: 'Select a staking position.' };
+    const pos = state.staking[assetName];
+    if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
+    const nowMs = Date.now();
+    accrueStaking(state, nowMs);
+    const staked = Number(pos.staked);
+    const rewards = roundAmount(Number(pos.rewards) || 0);
+    let amount = staked;
+    const partial = input.amount !== undefined && input.amount !== null && input.amount !== '';
+    if (partial) {
+      const requested = roundAmount(input.amount);
+      if (!Number.isFinite(requested) || requested <= 0) return { ok: false, error: 'Enter an unstake amount greater than zero.' };
+      amount = Math.min(staked, requested);
+    }
+    const remaining = roundAmount(staked - amount);
+    let credited = amount;
+    let claimed = 0;
+    if (remaining <= 0) {
+      // Full unstake: auto-claim any accrued rewards to the spendable balance.
+      claimed = rewards;
+      credited = roundAmount(amount + rewards);
+      delete state.staking[assetName];
+    } else {
+      pos.staked = remaining;
+    }
+    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + credited);
+    const eventApy = roundAmount(Number(pos.apy) || 0);
+    const eventIso = new Date(nowMs).toISOString();
+    if (!Array.isArray(state.stakingEvents)) state.stakingEvents = [];
+    const unstakeEvent = {
+      id: 'se_' + randHex(10),
+      assetName,
+      kind: 'unstake',
+      amount: roundAmount(amount),
+      apy: eventApy,
+      date: eventIso,
+      txId: randomTxId(assetName),
+      address: randomAddress(assetName)
+    };
+    if (claimed > 0) unstakeEvent.rewardsClaimed = roundAmount(claimed);
+    state.stakingEvents.push(unstakeEvent);
+    if (claimed > 0) {
+      state.stakingEvents.push({
+        id: 'se_' + randHex(10),
+        assetName,
+        kind: 'reward',
+        amount: roundAmount(claimed),
+        apy: eventApy,
+        date: eventIso,
+        txId: randomTxId(assetName),
+        address: randomAddress(assetName)
+      });
+    }
+    if (state.stakingEvents.length > 5000) state.stakingEvents = state.stakingEvents.slice(-5000);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, assetName, unstaked: amount, rewardsClaimed: claimed, credited };
+  },
+
+  claimRewards(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName) return { ok: false, error: 'Select a staking position.' };
+    const pos = state.staking[assetName];
+    if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
+    const nowMs = Date.now();
+    accrueStaking(state, nowMs);
+    const amount = roundAmount(Number(pos.rewards) || 0);
+    if (!(amount > 0)) return { ok: false, error: 'No staking rewards to claim yet.' };
+    const apy = roundAmount(Number(pos.apy) || 0);
+    pos.rewards = 0;
+    pos.lastAccrual = new Date(nowMs).toISOString();
+    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + amount);
+    const tx = {
+      id: 'tx_' + randHex(10),
+      assetName,
+      direction: 'in',
+      kind: 'reward',
+      apy,
+      amount,
+      appliedDelta: amount,
+      date: new Date(nowMs).toISOString(),
+      txId: randomTxId(assetName),
+      from: 'Staking rewards',
+      to: randomAddress(assetName),
+      note: ('Staking rewards \u00b7 ' + apy + '% APY').slice(0, 200),
+      status: 'confirmed',
+      confirmedAt: new Date(nowMs).toISOString()
+    };
+    state.transactions.push(tx);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, transaction: tx, amount };
+  },
+
   updateTx(payload) {
     const input = payload || {};
     const state = readState();
     const tx = state.transactions.find(t => t.id === input.id);
     if (!tx) return { ok: false, error: 'Transaction not found.' };
+    if (tx.kind === 'swap' || tx.kind === 'reward') {
+      return { ok: false, error: 'Swap and staking reward transactions cannot be edited. Delete and recreate instead.' };
+    }
 
     const oldAsset = tx.assetName;
     const oldDelta = txAppliedDelta(tx);
@@ -1428,6 +2433,18 @@ const actions = {
     tx.direction = newDir;
     tx.amount = newAmount;
     tx.appliedDelta = roundAmount(newDelta);
+    if (tx.kind === 'buy' && (newDir === 'out' || newAsset !== oldAsset)) {
+      delete tx.kind;
+      stripOnrampFields(tx);
+    }
+    if (tx.kind === 'sell' && (newDir !== 'out' || newAsset !== oldAsset)) {
+      // No longer a sale: return any cash credited by the simulated sale and
+      // drop the onramp order metadata.
+      const fiat = Math.round((Number(tx.fiatAmount) || 0) * 100) / 100;
+      if (fiat > 0) holdings.cash_usd = Math.max(0, roundAmount((holdings.cash_usd || 0) - fiat));
+      delete tx.kind;
+      stripOnrampFields(tx);
+    }
     cleanTxFields(tx, input, newAsset);
     if (payload && payload.txId === undefined) {
       // keep id; user can regenerate from the UI
@@ -1445,6 +2462,22 @@ const actions = {
     if (!tx) return { ok: false, error: 'Transaction not found.' };
     state.transactions = state.transactions.filter(t => t.id !== id);
     state.holdings[tx.assetName] = Math.max(0, roundAmount((state.holdings[tx.assetName] || 0) - txAppliedDelta(tx)));
+    if (tx.kind === 'swap') {
+      // Reverse the other leg too: return the swapped-from coins to the wallet.
+      const fromAsset = normalizeAssetName(tx.swapFromAsset);
+      const fromAmount = roundAmount(Number(tx.swapFromAmount));
+      if (fromAsset && fromAsset !== tx.assetName && Number.isFinite(fromAmount) && fromAmount > 0) {
+        state.holdings[fromAsset] = roundAmount((state.holdings[fromAsset] || 0) + fromAmount);
+      }
+    }
+    if (tx.kind === 'sell') {
+      // Deleting a simulated sale restores the sold crypto (above) and removes
+      // the net USD that was credited to Cash.
+      const fiat = Math.round((Number(tx.fiatAmount) || 0) * 100) / 100;
+      if (fiat > 0) {
+        state.holdings.cash_usd = Math.max(0, roundAmount((Number(state.holdings.cash_usd) || 0) - fiat));
+      }
+    }
     writeState(state);
     broadcast('sim:v2:state', { state });
     schedulePendingTimer();
@@ -1453,6 +2486,7 @@ const actions = {
 
   setBalances(payload) {
     const input = payload && payload.balances && typeof payload.balances === 'object' ? payload.balances : {};
+    const clearStaking = !!(payload && payload.clearStaking === true);
     const state = readState();
     let count = 0;
     for (const [name, value] of Object.entries(input)) {
@@ -1464,7 +2498,11 @@ const actions = {
       state.holdings[key] = roundAmount(n);
       count++;
     }
-    if (!count) return { ok: false, error: 'No balances to update.' };
+    if (!count && !clearStaking) return { ok: false, error: 'No balances to update.' };
+    if (clearStaking) {
+      state.staking = {};
+      state.stakingEvents = [];
+    }
     writeState(state);
     broadcast('sim:v2:state', { state });
     return { ok: true, state };
@@ -1513,6 +2551,21 @@ const actions = {
     if (Array.isArray(raw.transactions) && raw.transactions.length > 5000) {
       return { ok: false, error: 'Backup has too many transactions.' };
     }
+    if (raw.staking && typeof raw.staking === 'object' && !Array.isArray(raw.staking) && Object.keys(raw.staking).length > 2000) {
+      return { ok: false, error: 'Backup has too many staking positions.' };
+    }
+    if (raw.stakingEvents !== undefined && raw.stakingEvents !== null && !Array.isArray(raw.stakingEvents)) {
+      return { ok: false, error: 'Invalid simulation backup file.' };
+    }
+    if (Array.isArray(raw.stakingEvents) && raw.stakingEvents.length > 5000) {
+      return { ok: false, error: 'Backup has too many staking events.' };
+    }
+    if (raw.scheduledBuys !== undefined && raw.scheduledBuys !== null && !Array.isArray(raw.scheduledBuys)) {
+      return { ok: false, error: 'Invalid simulation backup file.' };
+    }
+    if (Array.isArray(raw.scheduledBuys) && raw.scheduledBuys.length > MAX_SCHEDULED_BUYS) {
+      return { ok: false, error: 'Backup has too many scheduled buys.' };
+    }
     for (const [, value] of holdingEntries) {
       const n = Number(value);
       if (!Number.isFinite(n) || n < 0 || n > 1e15) return { ok: false, error: 'Backup contains an invalid holding amount.' };
@@ -1525,6 +2578,9 @@ const actions = {
     writeState(normalized);
     broadcast('sim:v2:state', { state: normalized });
     schedulePendingTimer();
+    // Execute any imported scheduled buys that are already due, then arm the timer.
+    try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
+    scheduleScheduledBuysTimer();
     return { ok: true, state: normalized };
   },
 
@@ -1534,17 +2590,12 @@ const actions = {
   },
 
   reset() {
-    // Reset Demo wipes every simulated balance and transaction.
-    const state = {
-      version: 2,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      holdings: {},
-      transactions: []
-    };
+    // Reset Demo wipes every simulated balance, staking position and transaction.
+    const state = defaultState();
     writeState(state);
     broadcast('sim:v2:state', { state });
     schedulePendingTimer();
+    scheduleScheduledBuysTimer();
     return { ok: true, state };
   },
 
@@ -1552,6 +2603,550 @@ const actions = {
     refreshMarket(true);
     refreshHistory(false);
     return { ok: true, market: lastMarket, history: lastHistory };
+  },
+
+  /* ---- Wallet age & fake history ---------------------------------------- */
+
+  setWalletCreatedAt(payload) {
+    const input = payload || {};
+    const state = readState();
+    const ms = new Date(input.createdAt !== undefined ? input.createdAt : input.date).getTime();
+    if (!Number.isFinite(ms)) return { ok: false, error: 'Enter a valid wallet creation date.' };
+    const nowMs = Date.now();
+    if (ms > nowMs + 24 * HOUR_MS) return { ok: false, error: 'Creation date cannot be in the future.' };
+    const clamped = Math.min(ms, nowMs);
+    state.walletCreatedAt = new Date(clamped).toISOString();
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, walletCreatedAt: state.walletCreatedAt, ageMs: Math.max(0, nowMs - clamped) };
+  },
+
+  async ensureHistoryDepth(payload) {
+    const input = payload || {};
+    const state = readState();
+    let createdMs = Number(input.createdMs);
+    if (!Number.isFinite(createdMs)) {
+      createdMs = new Date(input.createdAt !== undefined ? input.createdAt : (state.walletCreatedAt || state.createdAt)).getTime();
+    }
+    if (!Number.isFinite(createdMs)) createdMs = Date.now() - 365 * DAY_MS;
+    for (const t of state.transactions || []) {
+      const tm = new Date(t.date).getTime();
+      if (Number.isFinite(tm) && tm < createdMs) createdMs = tm;
+    }
+    for (const ev of state.stakingEvents || []) {
+      const tm = new Date(ev.date).getTime();
+      if (Number.isFinite(tm) && tm < createdMs) createdMs = tm;
+    }
+    const supplied = input.assetTickers && typeof input.assetTickers === 'object' ? input.assetTickers : {};
+    const rawTickers = Array.isArray(input.tickers) ? input.tickers.slice() : [];
+    // Also include tickers for every held/staked asset, even without a mapping.
+    const seenNames = {};
+    for (const t of rawTickers) { if (t != null) seenNames[String(t).toUpperCase()] = true; }
+    const consider = (name) => {
+      const tick = normalizeTickerSym(supplied[name]) || fallbackTickerForAsset(name);
+      if (!tick) return;
+      if (seenNames[tick]) return;
+      rawTickers.push(tick);
+      seenNames[tick] = true;
+    };
+    Object.keys(state.holdings || {}).forEach(name => { if (name !== 'cash_usd' && state.holdings[name] > 0) consider(name); });
+    Object.keys(state.staking || {}).forEach(name => { if (state.staking[name] && state.staking[name].staked > 0) consider(name); });
+    (state.transactions || []).forEach(t => { if (t && t.assetName) consider(t.assetName); if (t && t.kind === 'swap' && t.swapFromAsset) consider(t.swapFromAsset); });
+    return ensureHistoryDepth(createdMs, rawTickers);
+  },
+
+  async generateHistory(payload) {
+    const input = payload || {};
+    const state = readState();
+    const nowMs = Date.now();
+    const countRaw = Math.round(Number(input.count));
+    const count = Math.max(4, Math.min(HISTORY_MAX_EVENTS, Number.isFinite(countRaw) ? countRaw : 200));
+    const createdInput = input.createdAt !== undefined && input.createdAt !== null && input.createdAt !== '' ? input.createdAt : state.walletCreatedAt;
+    let createdMs = new Date(createdInput).getTime();
+    if (!Number.isFinite(createdMs)) createdMs = new Date(state.createdAt).getTime();
+    if (!Number.isFinite(createdMs)) createdMs = nowMs - 365 * DAY_MS;
+    if (createdMs > nowMs - 2 * DAY_MS) createdMs = nowMs - 2 * DAY_MS;
+    const createdIso = new Date(createdMs).toISOString();
+    const replace = input.replace !== false;
+
+    const targets = {};
+    for (const [rawName, rawVal] of Object.entries(state.holdings || {})) {
+      const name = normalizeAssetName(rawName);
+      if (!name || name === 'cash_usd') continue;
+      const v = roundAmount(rawVal);
+      if (v > 0) targets[name] = roundAmount((targets[name] || 0) + v);
+    }
+    for (const [rawName, pos] of Object.entries(state.staking || {})) {
+      const name = normalizeAssetName(rawName);
+      if (!name || name === 'cash_usd' || !pos) continue;
+      const v = roundAmount((Number(pos.staked) || 0) + (Number(pos.rewards) || 0));
+      if (v > 0) targets[name] = roundAmount((targets[name] || 0) + v);
+    }
+    const assetNames = Object.keys(targets);
+    if (!assetNames.length) return { ok: false, error: 'Add a coin balance first \u2014 fake history needs holdings to end at.' };
+
+    const tickerOf = {};
+    const priceOf = {};
+    for (const name of assetNames) {
+      const suppliedTick = input.assetTickers && typeof input.assetTickers === 'object' ? input.assetTickers[name] : '';
+      tickerOf[name] = normalizeTickerSym(suppliedTick) || fallbackTickerForAsset(name);
+      const suppliedPx = input.assetPrices && typeof input.assetPrices === 'object' ? Number(input.assetPrices[name]) : NaN;
+      const mp = lastMarket && lastMarket.prices && tickerOf[name] ? lastMarket.prices[tickerOf[name]] : null;
+      let px = Number.isFinite(suppliedPx) && suppliedPx > 0 ? suppliedPx : (mp && Number(mp.price) > 0 ? Number(mp.price) : 1);
+      if (!(px > 0)) px = 1;
+      priceOf[name] = px;
+    }
+
+    const baseNeed = {};
+    if (replace) {
+      for (const name of assetNames) baseNeed[name] = targets[name];
+    } else {
+      const net = {};
+      for (const t of state.transactions || []) {
+        if (!t || !t.assetName) continue;
+        if (t.kind === 'swap') {
+          const fa = normalizeAssetName(t.swapFromAsset);
+          const fAmt = roundAmount(t.swapFromAmount);
+          if (fa && fAmt > 0) net[fa] = roundAmount((net[fa] || 0) - fAmt);
+          net[t.assetName] = roundAmount((net[t.assetName] || 0) + t.amount);
+        } else {
+          const delta = t.direction === 'out' ? -t.amount : t.amount;
+          net[t.assetName] = roundAmount((net[t.assetName] || 0) + delta);
+        }
+      }
+      for (const ev of state.stakingEvents || []) {
+        if (!ev || !ev.assetName) continue;
+        const delta = ev.kind === 'stake' ? -ev.amount : ev.amount;
+        net[ev.assetName] = roundAmount((net[ev.assetName] || 0) + delta);
+      }
+      for (const name of assetNames) {
+        const have = roundAmount(net[name] || 0);
+        const need = roundAmount(targets[name] - have);
+        if (need < -Math.max(1e-8, targets[name] * 1e-6)) {
+          return { ok: false, error: 'Existing transactions already exceed your ' + (tickerOf[name] || name) + ' balance. Enable "Replace existing history" or use Make Picture Older instead.' };
+        }
+        baseNeed[name] = Math.max(0, need);
+      }
+    }
+
+    const active = assetNames.filter(n => baseNeed[n] > 1e-8);
+    if (!active.length) return { ok: false, error: 'Existing history already matches your balances. Enable "Replace existing history" to regenerate it.' };
+
+    // Guarantee daily price history back to the creation date for the native
+    // portfolio chart before we price historical buys/swaps.
+    const allTickers = assetNames.map(n => tickerOf[n]).filter(Boolean);
+    await ensureHistoryDepth(createdMs, allTickers);
+
+    const startLimit = createdMs + Math.min(60e3, Math.max(MINUTE_MS, (nowMs - createdMs) * 0.002));
+    const endLimit = Math.max(startLimit + MINUTE_MS, nowMs - 30 * MINUTE_MS);
+    const span = Math.max(MINUTE_MS, endLimit - startLimit);
+    // Calendar-month activity buckets across the whole wallet age. The count
+    // input is treated as a minimum: the total is raised to meet the monthly
+    // floor (~7 per older month, ~10 per month in the last 12 months).
+    const periods = buildHistoryPeriods(startLimit, endLimit);
+    const minTotal = historyMinTotal(periods);
+    const totalCount = Math.min(HISTORY_MAX_EVENTS, Math.max(count, minTotal, active.length + 2));
+    const rnd = mulberry32(stableHash('history:' + createdMs + ':' + totalCount + ':' + active.join(',')));
+
+    // 1) Plan swaps (~10% of count, at most 14). Source coins get extra
+    //    acquisitions to cover what they spend; destinations need less.
+    const swapPlan = [];
+    const swapIn = {};
+    const swapOut = {};
+    if (active.length >= 2 && totalCount >= 10) {
+      const wantSwaps = Math.min(14, Math.max(1, Math.round(totalCount * 0.1)), Math.max(0, totalCount - active.length - 2));
+      const plannedIn = {};
+      const maxIn = {};
+      for (const n of active) { plannedIn[n] = 0; maxIn[n] = baseNeed[n] * 0.35; }
+      for (let i = 0; i < wantSwaps; i++) {
+        const destCandidates = active.filter(n => (maxIn[n] - plannedIn[n]) > Math.max(1e-8, baseNeed[n] * 0.04));
+        if (!destCandidates.length) break;
+        const d = destCandidates[Math.floor(rnd() * destCandidates.length)];
+        const remainingCap = maxIn[d] - plannedIn[d];
+        const toUnits = roundAmount(remainingCap * (0.35 + rnd() * 0.65));
+        if (!(toUnits > 0)) continue;
+        const srcCandidates = active.filter(n => n !== d);
+        const s = srcCandidates[Math.floor(rnd() * srcCandidates.length)];
+        const fromAmount = roundAmount(((toUnits * priceOf[d]) * (0.985 - rnd() * 0.02)) / priceOf[s]);
+        if (!(fromAmount > 0)) continue;
+        plannedIn[d] = roundAmount(plannedIn[d] + toUnits);
+        swapIn[d] = roundAmount((swapIn[d] || 0) + toUnits);
+        swapOut[s] = roundAmount((swapOut[s] || 0) + fromAmount);
+        swapPlan.push({
+          fromAsset: s,
+          toAsset: d,
+          fromAmount,
+          toAmount: toUnits,
+          swapUsd: Math.round(toUnits * priceOf[d] * 100) / 100
+        });
+      }
+    }
+
+    const acqNeed = {};
+    for (const n of assetNames) acqNeed[n] = roundAmount(baseNeed[n] + (swapOut[n] || 0) - (swapIn[n] || 0));
+    const activeAcq = assetNames.filter(n => acqNeed[n] > 1e-8);
+    if (!activeAcq.length) return { ok: false, error: 'Nothing to generate for these balances.' };
+
+    // 2) Split acquisition events across assets proportional to sqrt(value),
+    //    then across time with weights (i+1)^2 so early amounts are tiny and
+    //    the final events bring the wallet up to its current holdings.
+    const valueOf = {};
+    let totalSqrt = 0;
+    for (const n of activeAcq) {
+      const v = Math.max(acqNeed[n] * priceOf[n], 1e-6);
+      valueOf[n] = v;
+      totalSqrt += Math.sqrt(v);
+    }
+    const chunkBudget = Math.max(activeAcq.length, totalCount - swapPlan.length);
+    const chunksFor = {};
+    const fracs = [];
+    let assigned = 0;
+    for (const n of activeAcq) {
+      const exact = chunkBudget * (Math.sqrt(valueOf[n]) / totalSqrt);
+      const fl = Math.floor(exact);
+      const c = Math.max(1, fl);
+      chunksFor[n] = c;
+      assigned += c;
+      fracs.push({ n, frac: exact - fl });
+    }
+    while (assigned > chunkBudget) {
+      let pick = null;
+      for (const n of activeAcq) {
+        if (chunksFor[n] > 1 && (!pick || chunksFor[n] > chunksFor[pick])) pick = n;
+      }
+      if (!pick) break;
+      chunksFor[pick]--;
+      assigned--;
+    }
+    fracs.sort((a, b) => b.frac - a.frac);
+    let fi = 0;
+    while (assigned < chunkBudget && fracs.length) {
+      const n = fracs[fi % fracs.length].n;
+      chunksFor[n]++;
+      assigned++;
+      fi++;
+      if (fi > fracs.length * 4 + 4) break;
+    }
+
+    // 2b) Build a month-by-month activity schedule across the whole wallet
+    // age: every month gets several transactions (extra in the last 12
+    // months), clustered onto active days/weeks. Each asset's chunk i (larger
+    // later) maps to a progress quantile in that schedule, so value still
+    // grows from almost nothing to today's holdings.
+    const periodCounts = allocateHistoryCounts(periods, chunkBudget);
+    let schedTimes = [];
+    for (let p = 0; p < periods.length; p++) {
+      const pts = generatePeriodTimestamps(periods[p].start, periods[p].end, periodCounts[p], rnd);
+      for (const pt of pts) schedTimes.push(pt);
+    }
+    schedTimes.sort((a, b) => a - b);
+    if (schedTimes.length > chunkBudget) schedTimes = schedTimes.slice(schedTimes.length - chunkBudget);
+    while (schedTimes.length < chunkBudget) {
+      schedTimes.push(Math.round(startLimit + span * (0.2 + 0.75 * rnd())));
+      schedTimes.sort((a, b) => a - b);
+    }
+
+    // Each asset's chunks are ordered from first (small) to last (large) and
+    // spread across the full timeline. Assign them to schedule slots by their
+    // desired progress quantile: the sorted rank becomes the exact slot, so
+    // every month keeps its planned transaction count (no month is skipped or
+    // thinned out) while each asset still grows smoothly from early to late.
+    const plannedChunks = [];
+    for (const n of activeAcq) {
+      const c = chunksFor[n];
+      const wsum = c * (c + 1) * (2 * c + 1) / 6;
+      let remaining = acqNeed[n];
+      for (let i = 0; i < c; i++) {
+        let units;
+        if (i === c - 1) {
+          units = remaining;
+        } else {
+          units = roundAmount(acqNeed[n] * ((i + 1) * (i + 1)) / wsum);
+          if (units > remaining) units = remaining;
+        }
+        remaining = roundAmount(remaining - units);
+        plannedChunks.push({
+          asset: n,
+          units,
+          desired: ((i + 0.5) / c) * chunkBudget,
+          order: i
+        });
+      }
+    }
+    plannedChunks.sort((a, b) => (a.desired - b.desired) || (a.asset < b.asset ? -1 : (a.asset > b.asset ? 1 : 0)) || (a.order - b.order));
+    const events = [];
+    const allChunks = [];
+    for (let slot = 0; slot < plannedChunks.length; slot++) {
+      const ch = plannedChunks[slot];
+      if (!(ch.units > 0)) continue;
+      const baseT = schedTimes[Math.min(chunkBudget - 1, slot)];
+      let t = Math.round(baseT + (rnd() - 0.5) * 18 * MINUTE_MS);
+      if (t < startLimit) t = startLimit;
+      if (t > endLimit) t = endLimit;
+      allChunks.push({ asset: ch.asset, units: ch.units, t });
+    }
+
+    let buys = 0;
+    let receives = 0;
+    for (const ch of allChunks) {
+      const iso = new Date(ch.t).toISOString();
+      if (rnd() < 0.55) {
+        const px = historyPriceForTicker(tickerOf[ch.asset], ch.t, priceOf[ch.asset]);
+        let fiat = Math.round(ch.units * px * 100) / 100;
+        if (!(fiat >= 0.01)) fiat = 0.01;
+        events.push({
+          id: 'tx_' + randHex(10),
+          assetName: ch.asset,
+          direction: 'in',
+          kind: 'buy',
+          amount: ch.units,
+          appliedDelta: ch.units,
+          date: iso,
+          txId: randomTxId(ch.asset),
+          from: randomAddress(ch.asset),
+          to: randomAddress(ch.asset),
+          note: 'Bought for $' + fiat.toFixed(2),
+          status: 'confirmed',
+          confirmedAt: iso,
+          source: 'onramp',
+          provider: 'moonpay',
+          paymentMethodType: 'card',
+          orderId: 'sim_' + randHex(12),
+          fiatAmount: fiat,
+          fiatAsset: 'USD',
+          price: px
+        });
+        buys++;
+      } else {
+        events.push({
+          id: 'tx_' + randHex(10),
+          assetName: ch.asset,
+          direction: 'in',
+          amount: ch.units,
+          appliedDelta: ch.units,
+          date: iso,
+          txId: randomTxId(ch.asset),
+          from: randomAddress(ch.asset),
+          to: randomAddress(ch.asset),
+          note: '',
+          status: 'confirmed',
+          confirmedAt: iso
+        });
+        receives++;
+      }
+    }
+
+    // 3) Schedule swaps mid/late, then repair each swap so the source coin
+    //    has already been acquired before it is swapped away.
+    if (swapPlan.length) {
+      const acqByAsset = {};
+      for (const ch of allChunks) {
+        if (!acqByAsset[ch.asset]) acqByAsset[ch.asset] = [];
+        acqByAsset[ch.asset].push(ch);
+      }
+      Object.keys(acqByAsset).forEach(k => acqByAsset[k].sort((a, b) => a.t - b.t));
+      const ordered = swapPlan
+        .map(sp => ({ sp, t: Math.round(startLimit + (0.45 + 0.5 * rnd()) * span) }))
+        .sort((a, b) => a.t - b.t);
+      const cumOut = {};
+      let lastSwapT = 0;
+      const maxT = nowMs - 2 * MINUTE_MS;
+      for (const item of ordered) {
+        const sp = item.sp;
+        const s = sp.fromAsset;
+        const required = roundAmount((cumOut[s] || 0) + sp.fromAmount);
+        const list = acqByAsset[s] || [];
+        let cum = 0;
+        let readyT = createdMs;
+        for (const ch of list) {
+          cum = roundAmount(cum + ch.units);
+          readyT = ch.t + 15 * MINUTE_MS;
+          if (cum >= required - 1e-9) break;
+        }
+        let t = Math.max(item.t, readyT);
+        if (t <= lastSwapT) t = lastSwapT + 45e3;
+        if (t > maxT) t = maxT;
+        item.t = t;
+        cumOut[s] = required;
+        lastSwapT = t;
+      }
+      for (const item of ordered) {
+        const sp = item.sp;
+        const iso = new Date(item.t).toISOString();
+        const fromTick = tickerOf[sp.fromAsset] || sp.fromAsset;
+        const toTick = tickerOf[sp.toAsset] || sp.toAsset;
+        events.push({
+          id: 'tx_' + randHex(10),
+          assetName: sp.toAsset,
+          direction: 'in',
+          kind: 'swap',
+          amount: sp.toAmount,
+          appliedDelta: sp.toAmount,
+          swapFromAsset: sp.fromAsset,
+          swapFromAmount: sp.fromAmount,
+          swapUsd: sp.swapUsd,
+          date: iso,
+          txId: randomTxId(sp.toAsset),
+          from: ('Swap \u2014 ' + fromTick).slice(0, 160),
+          to: randomAddress(sp.toAsset),
+          note: ('Swapped ' + fromTick + ' \u2192 ' + toTick).slice(0, 200),
+          status: 'confirmed',
+          confirmedAt: iso
+        });
+      }
+    }
+
+    events.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    if (replace) {
+      state.transactions = events;
+      state.stakingEvents = [];
+    } else {
+      state.transactions = (state.transactions || []).concat(events);
+      if (state.transactions.length > 5000) state.transactions = state.transactions.slice(-5000);
+    }
+    state.walletCreatedAt = createdIso;
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    const times = events.map(e => new Date(e.date).getTime()).filter(Number.isFinite);
+    let totalValue = 0;
+    for (const n of assetNames) totalValue += targets[n] * priceOf[n];
+    const spanYears = Math.max(1 / 12, (nowMs - createdMs) / (365.25 * DAY_MS));
+    const spanMonths = Math.max(1, (nowMs - createdMs) / (30.44 * DAY_MS));
+    return {
+      ok: true,
+      state,
+      generated: events.length,
+      buys,
+      receives,
+      swaps: swapPlan.length,
+      avgPerYear: Math.round((events.length / spanYears) * 10) / 10,
+      avgPerMonth: Math.round((events.length / spanMonths) * 10) / 10,
+      fromDate: new Date(Math.min.apply(null, times)).toISOString(),
+      toDate: new Date(Math.max.apply(null, times)).toISOString(),
+      totalValue: Math.round(totalValue * 100) / 100
+    };
+  },
+
+  async stretchHistoryDates(payload) {
+    const input = payload || {};
+    const state = readState();
+    const nowMs = Date.now();
+    const createdInput = input.createdAt !== undefined && input.createdAt !== null && input.createdAt !== '' ? input.createdAt : state.walletCreatedAt;
+    const createdMs = new Date(createdInput).getTime();
+    if (!Number.isFinite(createdMs)) return { ok: false, error: 'Enter a valid wallet creation date first.' };
+    if (createdMs > nowMs - DAY_MS) return { ok: false, error: 'Set the wallet creation date at least a day in the past first.' };
+    const txs = (state.transactions || []).filter(t => t && t.status !== 'pending');
+    const evs = Array.isArray(state.stakingEvents) ? state.stakingEvents : [];
+    let earliest = Infinity;
+    let latest = -Infinity;
+    const scan = (iso) => {
+      const ms = new Date(iso).getTime();
+      if (!Number.isFinite(ms)) return;
+      if (ms < earliest) earliest = ms;
+      if (ms > latest) latest = ms;
+    };
+    for (const t of txs) scan(t.date);
+    for (const ev of evs) scan(ev.date);
+    if (!Number.isFinite(earliest) || !Number.isFinite(latest)) {
+      return { ok: false, error: 'No dated history yet. Generate fake history first.' };
+    }
+    if (createdMs >= earliest - 60e3) {
+      return { ok: false, error: 'Wallet creation date must be earlier than the oldest transaction (' + new Date(earliest).toISOString().slice(0, 10) + '). Pick an earlier date or use a preset.' };
+    }
+    const spanIn = Math.max(0, latest - earliest);
+    const outEnd = nowMs - 60e3;
+    const spanOut = outEnd - createdMs;
+    if (!(spanOut > 0)) return { ok: false, error: 'Creation date is too close to now.' };
+    const mapTime = (iso) => {
+      const ms = new Date(iso).getTime();
+      if (!Number.isFinite(ms)) return createdMs;
+      if (spanIn < 1000) return createdMs;
+      const frac = Math.max(0, Math.min(1, (ms - earliest) / spanIn));
+      return Math.round(createdMs + frac * spanOut);
+    };
+    let moved = 0;
+    const tickerSet = new Set();
+    for (const t of txs) {
+      if (!t) continue;
+      const iso = new Date(mapTime(t.date)).toISOString();
+      t.date = iso;
+      if (t.confirmedAt !== undefined || t.kind || t.status === 'confirmed') t.confirmedAt = iso;
+      moved++;
+      if (t.assetName) tickerSet.add(t.assetName);
+      if (t.kind === 'swap' && t.swapFromAsset) tickerSet.add(t.swapFromAsset);
+    }
+    for (const ev of evs) {
+      if (!ev) continue;
+      ev.date = new Date(mapTime(ev.date)).toISOString();
+      if (ev.assetName) tickerSet.add(ev.assetName);
+    }
+    const supplied = input.assetTickers && typeof input.assetTickers === 'object' ? input.assetTickers : {};
+    const tickList = Array.from(tickerSet).map(n => normalizeTickerSym(supplied[n]) || fallbackTickerForAsset(n));
+    await ensureHistoryDepth(createdMs, tickList);
+    state.walletCreatedAt = new Date(createdMs).toISOString();
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return {
+      ok: true,
+      state,
+      moved,
+      stakingMoved: evs.length,
+      oldestBefore: new Date(earliest).toISOString(),
+      newestBefore: new Date(latest).toISOString(),
+      fromDate: new Date(createdMs).toISOString(),
+      toDate: new Date(outEnd).toISOString()
+    };
+  },
+
+  /* ---- Delayed (scheduled) buys ----------------------------------------- */
+
+  scheduleBuy(payload) {
+    const input = payload || {};
+    const state = readState();
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName || assetName === 'cash_usd') return { ok: false, error: 'Select an asset.' };
+    const usd = Math.round((Number(input.usd) || 0) * 100) / 100;
+    if (!Number.isFinite(usd) || usd <= 0) return { ok: false, error: 'Enter a USD amount greater than zero.' };
+    if (usd > 1e12) return { ok: false, error: 'That USD amount is too large.' };
+    const units = roundAmount(input.units);
+    if (!Number.isFinite(units) || !(units > 0)) return { ok: false, error: 'That USD amount buys too little of this coin.' };
+    if (units > 1e15) return { ok: false, error: 'That coin amount is too large.' };
+    let delayMs = Number(input.delayMs);
+    if (!Number.isFinite(delayMs) || delayMs <= 0) delayMs = (Number(input.delaySeconds) || 0) * 1000;
+    if (!(delayMs > 0)) return { ok: false, error: 'Enter a delay greater than zero.' };
+    if (delayMs < 1000) delayMs = 1000;
+    if (delayMs > MAX_SCHEDULE_DELAY_MS) return { ok: false, error: 'Delay cannot be longer than 30 days.' };
+    if (!Array.isArray(state.scheduledBuys)) state.scheduledBuys = [];
+    if (state.scheduledBuys.length >= MAX_SCHEDULED_BUYS) return { ok: false, error: 'Too many scheduled buys (limit ' + MAX_SCHEDULED_BUYS + ').' };
+    const nowMs = Date.now();
+    const price = Number(input.price);
+    const sb = {
+      id: 'sb_' + randHex(8),
+      assetName,
+      usd,
+      units,
+      price: Number.isFinite(price) && price > 0 ? price : 0,
+      createdAt: new Date(nowMs).toISOString(),
+      dueAt: new Date(nowMs + Math.round(delayMs)).toISOString()
+    };
+    state.scheduledBuys.push(sb);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    scheduleScheduledBuysTimer();
+    return { ok: true, state, scheduledBuy: sb };
+  },
+
+  cancelScheduledBuy(payload) {
+    const state = readState();
+    const id = payload && payload.id;
+    if (!Array.isArray(state.scheduledBuys)) state.scheduledBuys = [];
+    const before = state.scheduledBuys.length;
+    state.scheduledBuys = state.scheduledBuys.filter(sb => !sb || sb.id !== id);
+    if (state.scheduledBuys.length === before) return { ok: false, error: 'Scheduled buy not found.' };
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    scheduleScheduledBuysTimer();
+    return { ok: true, state };
   },
 
   market() {
@@ -1582,10 +3177,12 @@ function init() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   const loadedState = readState();
   if (creditLegacyPendingIncoming(loadedState)) writeState(loadedState);
-  // Confirm any pending incoming transfers that matured while the app was
-  // closed, then keep a timer armed for the rest.
+  // Confirm any pending incoming transfers and execute any scheduled buys
+  // that matured while the app was closed, then keep timers armed for the rest.
   confirmDueTransactions();
   schedulePendingTimer();
+  try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
+  scheduleScheduledBuysTimer();
 
   // Seed memory from disk caches before the first window asks for data.
   loadMarketCache();
@@ -1596,6 +3193,34 @@ function init() {
     // asset has a chart before the first paint.
     ensureHistoryCoverage(true);
   }
+  // Make sure daily price history reaches back to the wallet creation date /
+  // oldest transaction so old portfolio charts price correctly on first paint.
+  try {
+    const bootState = readState();
+    let earliest = new Date(bootState.walletCreatedAt || bootState.createdAt).getTime();
+    if (!Number.isFinite(earliest)) earliest = Date.now();
+    const tickSet = new Set();
+    const addName = (n) => {
+      if (!n || n === 'cash_usd') return;
+      tickSet.add(fallbackTickerForAsset(n));
+    };
+    for (const t of bootState.transactions || []) {
+      const tm = new Date(t.date).getTime();
+      if (Number.isFinite(tm) && tm < earliest) earliest = tm;
+      addName(t.assetName);
+      if (t.kind === 'swap') addName(t.swapFromAsset);
+    }
+    for (const ev of bootState.stakingEvents || []) {
+      const tm = new Date(ev.date).getTime();
+      if (Number.isFinite(tm) && tm < earliest) earliest = tm;
+      addName(ev.assetName);
+    }
+    for (const [name, v] of Object.entries(bootState.holdings || {})) { if (v > 0) addName(name); }
+    for (const [name, pos] of Object.entries(bootState.staking || {})) { if (pos && pos.staked > 0) addName(name); }
+    if (tickSet.size) {
+      ensureHistoryDepth(earliest, Array.from(tickSet)).catch(() => { /* best effort */ });
+    }
+  } catch (err) { /* ignore depth warmup errors */ }
 
   if (app.isReady()) blockNetwork(session.defaultSession);
   app.on('session-created', blockNetwork);
@@ -1648,6 +3273,7 @@ app.on('will-quit', () => {
   if (marketTimer) clearInterval(marketTimer);
   if (historyTimer) clearInterval(historyTimer);
   if (pendingTimer) clearTimeout(pendingTimer);
+  if (scheduledBuyTimer) clearTimeout(scheduledBuyTimer);
   if (historySaveTimer) clearTimeout(historySaveTimer);
 });
 
