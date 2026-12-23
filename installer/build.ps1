@@ -32,7 +32,8 @@ if (-not (Test-Path -LiteralPath $payloadDir)) {
   New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
 }
 
-if ($RebuildPayload -or -not (Test-Path -LiteralPath $PayloadZip)) {
+# Always rebuild payload so releases never ship stale app files.
+if ($true) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   if (Test-Path -LiteralPath $PayloadZip) { Remove-Item -LiteralPath $PayloadZip -Force }
   Write-Host 'Compressing isolated app into payload.zip (about 20 seconds)...'

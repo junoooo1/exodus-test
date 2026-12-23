@@ -43,8 +43,9 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 | Original Exodus install | **Not touched by the standalone installer.** Only the optional source build reads it (hashes and copies it) via `tools/extract-copy.js`; it never edits or moves the original. |
 | Original wallet data (`%APPDATA%\exodus`, `%LOCALAPPDATA%\exodus`) | **Never opened or touched.** The app refuses to start if `--datadir` points there or does not contain `ExodusTest`. |
 | Test profile | Stored separately in `%LOCALAPPDATA%\ExodusTest\userData` (simulation data in `exodus-sim\simulation.json`). |
-| Real blockchain transactions | **None.** Renderer HTTP/HTTPS/WebSocket requests are cancelled and native Send is simulated in the UI layer. |
-| Network requests from the simulation layer | Only public market-data endpoints: CoinGecko, CoinPaprika and Binance (prices, tickers, klines). See the URLs in `sim-source/src/app/main/sim-main.js`. |
+| Real blockchain transactions | **None.** Renderer HTTP/HTTPS/WebSocket requests are cancelled and native Send is simulated in the UI layer. Peer transfers only move fake balances between Exodus Test profiles. |
+| Network requests from the simulation layer | Public market-data endpoints: CoinGecko, CoinPaprika and Binance (prices, tickers, klines). In addition, if GitHub peer sync is enabled, the main process talks to `api.github.com` for the private hashed peer registry (`junoooo1/exodus-test-registry`, override with `EXODUS_TEST_GITHUB_REPO`). See the URLs in `sim-source/src/app/main/sim-main.js`. |
+| Peer registry privacy | Only one-way SHA-256 hashes of receive addresses, display names, peer IDs, proof-of-address transfers and a sealed sender-address envelope (AES-256-GCM, key derived from the recipient's raw address plus transfer fields) are published to the local relay folder and private GitHub repo. Raw receive addresses stay in local `exodus-sim/identity.json`; registry, relay and cache files never contain them in plaintext. Set `EXODUS_TEST_GITHUB_SYNC=0` to disable GitHub sync. |
 | Accounts / telemetry | None. No analytics, no accounts, no remote control, no personal data collection. |
 
 > The isolated copy runs the original Exodus desktop application code (unmodified apart from the
@@ -84,10 +85,12 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
 
 1. **Read the three added files** — plain, unminified JavaScript/CSS:
    - `sim-source/src/app/main/sim-main.js` — main-process simulation layer: state file, price
-     fetching, network blocking, isolation guard (`assertIsolated`), IPC handlers.
+     fetching, network blocking, isolation guard (`assertIsolated`), IPC handlers, private hashed
+     peer registry and sealed peer transfers.
    - `sim-source/src/static/sim/sim.js` — renderer UI: Add Transaction dialog, balances editor,
-     USD conversion, state sync into the native store.
-   - `sim-source/src/static/sim/sim.css` — styles for the dialog.
+     USD conversion, state sync into the native store, native Send bridge, notifications and
+     Exodus Test People card.
+   - `sim-source/src/static/sim/sim.css` — styles for the dialog, peer card and native Send bridge.
 2. **Read the installer** — `installer/ExodusTestSetup.cs` and `installer/build.ps1`. No network
    or download calls; extraction + two shortcuts + optional launch.
 3. **Read the patcher** — `tools/patch-copy.js` prints every change it makes. The only edits to
@@ -105,8 +108,9 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
    ```powershell
    Select-String -Path sim-source\src\app\main\sim-main.js,sim-source\src\static\sim\sim.js,installer\ExodusTestSetup.cs -Pattern 'https?://'
    ```
-   The only endpoints are `api.coingecko.com`, `api.coinpaprika.com`, `api.binance.com`, the
-   installer's GitHub link, and an SVG XML namespace.
+   The only endpoints are `api.coingecko.com`, `api.coinpaprika.com`, `api.binance.com`,
+   `api.github.com` (private hashed peer registry when sync is enabled), the installer's GitHub
+   link, and an SVG XML namespace.
 6. **Or build from source** — after `npm run extract`, compare `install\resources\app` with your
    official Exodus `app.asar` (SHA-256 printed by the extract script; base hash
    `99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df`).

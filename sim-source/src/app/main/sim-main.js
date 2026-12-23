@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
+const { spawn } = require('child_process');
 const electron = require('electron');
 
 const { app, ipcMain, session, shell } = electron;
@@ -36,6 +37,10 @@ let STATE_DIR;
 let STATE_FILE;
 let MARKET_CACHE_FILE;
 let HISTORY_CACHE_FILE;
+let IDENTITY_FILE;
+let NETWORK_CACHE_FILE;
+let RELAY_DIR;
+let FUSION_PROFILE_FILE;
 
 /* ------------------------------------------------------------------------- */
 /* Random realistic transaction ids / addresses                               */
@@ -151,6 +156,9 @@ function isProviderFromLabel(value) {
 }
 
 const PENDING_RECEIVE_MS = 60e3;
+// A peer transfer is published right when the sender's transaction completes,
+// but the recipient only starts Receiving... two seconds after it was sent.
+const PEER_DELIVERY_DELAY_MS = 2e3;
 const MAX_SCHEDULED_BUYS = 200;
 const MAX_SCHEDULE_DELAY_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -170,6 +178,142 @@ const roundAmount = n => {
   if (!Number.isFinite(v)) return 0;
   return Math.round(v * 1e8) / 1e8;
 };
+
+// Native Exodus portfolios are called wallet accounts (`exodus_0`,
+// `exodus_1`, ...). `exodus_0` keeps the original top-level state fields so
+// existing simulation.json files keep loading unchanged; every other
+// portfolio stores its own holdings/staking ledger in state.accounts[id].
+const WALLET_ACCOUNT_RE = /^exodus_(0|[1-9][0-9]{0,5})$/;
+
+function normalizeWalletAccountName(value) {
+  const s = String(value == null ? '' : value).trim();
+  return WALLET_ACCOUNT_RE.test(s) ? s : 'exodus_0';
+}
+
+function emptyAccountLedger() {
+  return { holdings: {}, staking: {}, stakingEvents: [] };
+}
+
+function ensureAccountState(state, walletAccount) {
+  const acct = normalizeWalletAccountName(walletAccount);
+  if (acct === 'exodus_0') return state;
+  if (!state.accounts || typeof state.accounts !== 'object' || Array.isArray(state.accounts)) state.accounts = {};
+  let acctState = state.accounts[acct];
+  if (!acctState || typeof acctState !== 'object' || Array.isArray(acctState)) {
+    acctState = emptyAccountLedger();
+    state.accounts[acct] = acctState;
+  }
+  if (!acctState.holdings || typeof acctState.holdings !== 'object' || Array.isArray(acctState.holdings)) acctState.holdings = {};
+  if (!acctState.staking || typeof acctState.staking !== 'object' || Array.isArray(acctState.staking)) acctState.staking = {};
+  if (!Array.isArray(acctState.stakingEvents)) acctState.stakingEvents = [];
+  return acctState;
+}
+
+// Read-only ledger lookup. Mutating actions use ledgerFor() so a new
+// portfolio gets an entry even before it holds anything.
+function ledgerOf(state, walletAccount) {
+  const acct = normalizeWalletAccountName(walletAccount);
+  if (acct === 'exodus_0') return state;
+  const acctState = state && state.accounts && typeof state.accounts === 'object' && !Array.isArray(state.accounts)
+    ? state.accounts[acct]
+    : null;
+  return acctState && typeof acctState === 'object' && !Array.isArray(acctState) ? acctState : null;
+}
+
+function ledgerFor(state, walletAccount) {
+  const acct = normalizeWalletAccountName(walletAccount);
+  if (acct === 'exodus_0') return state;
+  return ensureAccountState(state, acct);
+}
+
+function allStateLedgers(state) {
+  const out = [{ walletAccount: 'exodus_0', ledger: state }];
+  const accounts = state && state.accounts && typeof state.accounts === 'object' && !Array.isArray(state.accounts)
+    ? state.accounts
+    : {};
+  for (const acct of Object.keys(accounts).sort()) {
+    if (!WALLET_ACCOUNT_RE.test(acct) || acct === 'exodus_0') continue;
+    const acctState = ensureAccountState(state, acct);
+    out.push({ walletAccount: acct, ledger: acctState });
+  }
+  return out;
+}
+
+function normalizeHoldingsMap(raw) {
+  const holdings = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return holdings;
+  let count = 0;
+  for (const [name, value] of Object.entries(raw)) {
+    if (count >= 2000) break;
+    const key = normalizeAssetName(name);
+    const n = Number(value);
+    if (!key || !Number.isFinite(n) || n < 0) continue;
+    if (!(key in holdings)) count++;
+    holdings[key] = roundAmount(n);
+  }
+  return holdings;
+}
+
+function normalizeStakingMap(raw, nowMs) {
+  const staking = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return staking;
+  let count = 0;
+  for (const [name, pos] of Object.entries(raw)) {
+    if (count >= 2000) break;
+    const key = normalizeAssetName(name);
+    if (!key || !pos || typeof pos !== 'object') continue;
+    const staked = Number(pos.staked);
+    if (!Number.isFinite(staked) || staked <= 0) continue;
+    const apyRaw = Number(pos.apy);
+    const apy = Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? apyRaw : 0;
+    const rewardsRaw = Number(pos.rewards);
+    const rewards = Number.isFinite(rewardsRaw) && rewardsRaw > 0 ? roundAmount(rewardsRaw) : 0;
+    let sinceMs = new Date(pos.since).getTime();
+    if (!Number.isFinite(sinceMs)) sinceMs = nowMs;
+    let lastMs = new Date(pos.lastAccrual).getTime();
+    if (!Number.isFinite(lastMs)) lastMs = nowMs;
+    if (lastMs > nowMs) lastMs = nowMs;
+    staking[key] = {
+      staked: roundAmount(staked),
+      rewards,
+      apy: roundAmount(apy),
+      since: new Date(sinceMs).toISOString(),
+      lastAccrual: new Date(lastMs).toISOString()
+    };
+    count++;
+  }
+  return staking;
+}
+
+function normalizeStakingEventsList(raw, forcedAccount) {
+  const stakingEvents = [];
+  if (!Array.isArray(raw)) return stakingEvents;
+  for (const ev of raw) {
+    if (stakingEvents.length >= 5000) break;
+    if (!ev || typeof ev !== 'object') continue;
+    const assetName = normalizeAssetName(ev.assetName);
+    const kind = ev.kind === 'stake' || ev.kind === 'unstake' || ev.kind === 'reward' ? ev.kind : '';
+    const amount = Number(ev.amount);
+    if (!assetName || !kind || !Number.isFinite(amount) || amount <= 0 || amount > 1e15) continue;
+    const out = {
+      id: typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 80) : 'se_' + randHex(10),
+      assetName,
+      kind,
+      amount: roundAmount(amount),
+      date: normalizeDate(ev.date),
+      txId: typeof ev.txId === 'string' && ev.txId ? ev.txId.slice(0, 160) : randomTxId(assetName)
+    };
+    const acct = normalizeWalletAccountName(forcedAccount === undefined ? ev.walletAccount : forcedAccount);
+    if (acct !== 'exodus_0') out.walletAccount = acct;
+    if (typeof ev.address === 'string' && ev.address) out.address = stripSimulatedLabel(ev.address).slice(0, 160);
+    const apyRaw = Number(ev.apy);
+    if (Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000) out.apy = roundAmount(apyRaw);
+    const rewardsRaw = Number(ev.rewardsClaimed);
+    if (Number.isFinite(rewardsRaw) && rewardsRaw > 0) out.rewardsClaimed = roundAmount(rewardsRaw);
+    stakingEvents.push(out);
+  }
+  return stakingEvents;
+}
 
 function defaultState() {
   // Every fresh profile starts empty: all balances are zero and there are no
@@ -203,69 +347,39 @@ function normalizeState(parsed) {
   if (!parsed || parsed.version !== 2 || !parsed.holdings || typeof parsed.holdings !== 'object' || !Array.isArray(parsed.transactions)) {
     return null;
   }
-  const holdings = {};
-  for (const [name, value] of Object.entries(parsed.holdings || {})) {
-    const key = normalizeAssetName(name);
-    const n = Number(value);
-    if (key && Number.isFinite(n) && n >= 0) holdings[key] = roundAmount(n);
-  }
   const nowMs = Date.now();
-  // Staking positions (simulated): { staked, rewards, apy, since, lastAccrual }.
-  // Missing/invalid blocks are simply dropped so older backups keep loading.
-  const staking = {};
-  if (parsed.staking && typeof parsed.staking === 'object' && !Array.isArray(parsed.staking)) {
-    for (const [name, pos] of Object.entries(parsed.staking)) {
-      const key = normalizeAssetName(name);
-      if (!key || !pos || typeof pos !== 'object') continue;
-      const staked = Number(pos.staked);
-      if (!Number.isFinite(staked) || staked <= 0) continue;
-      const apyRaw = Number(pos.apy);
-      const apy = Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? apyRaw : 0;
-      const rewardsRaw = Number(pos.rewards);
-      const rewards = Number.isFinite(rewardsRaw) && rewardsRaw > 0 ? roundAmount(rewardsRaw) : 0;
-      let sinceMs = new Date(pos.since).getTime();
-      if (!Number.isFinite(sinceMs)) sinceMs = nowMs;
-      let lastMs = new Date(pos.lastAccrual).getTime();
-      if (!Number.isFinite(lastMs)) lastMs = nowMs;
-      if (lastMs > nowMs) lastMs = nowMs;
-      staking[key] = {
-        staked: roundAmount(staked),
-        rewards,
-        apy: roundAmount(apy),
-        since: new Date(sinceMs).toISOString(),
-        lastAccrual: new Date(lastMs).toISOString()
+  // Native portfolios beyond exodus_0 keep their own ledger under
+  // state.accounts[exodus_N]; the original top-level fields stay canonical
+  // for exodus_0 so existing profiles and backups keep their exact shape.
+  const extraAccounts = {};
+  const ensureExtraAccount = acct => {
+    const id = normalizeWalletAccountName(acct);
+    if (id === 'exodus_0') return null;
+    if (!extraAccounts[id]) extraAccounts[id] = emptyAccountLedger();
+    return extraAccounts[id];
+  };
+  if (parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+    for (const [acctRaw, data] of Object.entries(parsed.accounts)) {
+      const acct = String(acctRaw || '');
+      if (acct === 'exodus_0' || !WALLET_ACCOUNT_RE.test(acct)) continue;
+      if (Object.keys(extraAccounts).length >= 100) break;
+      const src = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+      extraAccounts[acct] = {
+        holdings: normalizeHoldingsMap(src.holdings),
+        staking: normalizeStakingMap(src.staking, nowMs),
+        stakingEvents: normalizeStakingEventsList(src.stakingEvents, acct)
       };
     }
   }
+  const holdings = normalizeHoldingsMap(parsed.holdings);
+  // Staking positions (simulated): { staked, rewards, apy, since, lastAccrual }.
+  // Missing/invalid blocks are simply dropped so older backups keep loading.
+  const staking = normalizeStakingMap(parsed.staking, nowMs);
   // Staking activity log (simulated): one entry per stake/unstake/reward
   // event. Kept separately from state.transactions so the Studio transactions
   // list only shows transfers, buys, swaps and reward claims; these drive the
   // native Exodus History staking rows. Older backups without it load empty.
-  const stakingEvents = [];
-  if (Array.isArray(parsed.stakingEvents)) {
-    for (const ev of parsed.stakingEvents) {
-      if (stakingEvents.length >= 5000) break;
-      if (!ev || typeof ev !== 'object') continue;
-      const assetName = normalizeAssetName(ev.assetName);
-      const kind = ev.kind === 'stake' || ev.kind === 'unstake' || ev.kind === 'reward' ? ev.kind : '';
-      const amount = Number(ev.amount);
-      if (!assetName || !kind || !Number.isFinite(amount) || amount <= 0 || amount > 1e15) continue;
-      const out = {
-        id: typeof ev.id === 'string' && ev.id ? ev.id.slice(0, 80) : 'se_' + randHex(10),
-        assetName,
-        kind,
-        amount: roundAmount(amount),
-        date: normalizeDate(ev.date),
-        txId: typeof ev.txId === 'string' && ev.txId ? ev.txId.slice(0, 160) : randomTxId(assetName)
-      };
-      if (typeof ev.address === 'string' && ev.address) out.address = stripSimulatedLabel(ev.address).slice(0, 160);
-      const apyRaw = Number(ev.apy);
-      if (Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000) out.apy = roundAmount(apyRaw);
-      const rewardsRaw = Number(ev.rewardsClaimed);
-      if (Number.isFinite(rewardsRaw) && rewardsRaw > 0) out.rewardsClaimed = roundAmount(rewardsRaw);
-      stakingEvents.push(out);
-    }
-  }
+  const stakingEvents = normalizeStakingEventsList(parsed.stakingEvents, 'exodus_0');
   const transactions = [];
   for (const t of parsed.transactions) {
     if (!t || typeof t !== 'object') continue;
@@ -278,8 +392,11 @@ function normalizeState(parsed) {
     // Buys must look like they came from a random wallet, never a provider
     // label ("Exodus Buy" / "Exodus Pay"). Stable per transaction via txId.
     const fromLabel = !rawFrom || isProviderFromLabel(rawFrom);
+    const walletAccount = normalizeWalletAccountName(t.walletAccount);
+    if (walletAccount !== 'exodus_0') ensureExtraAccount(walletAccount);
     const tx = {
       id: typeof t.id === 'string' && t.id ? t.id : 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction: t.direction === 'out' ? 'out' : 'in',
       amount: roundAmount(amount),
@@ -306,6 +423,25 @@ function normalizeState(parsed) {
       tx.kind = 'reward';
       const rApy = Number(t.apy);
       if (Number.isFinite(rApy) && rApy >= 0 && rApy <= 1000) tx.apy = roundAmount(rApy);
+    } else if (t.kind === 'peer' || t.kind === 'own') {
+      tx.kind = t.kind;
+    }
+    // Peer transfer metadata. Added by the GitHub / local relay peer registry;
+    // older backups without these fields remain unchanged.
+    if (typeof t.ownTransferId === 'string' && /^ot_[a-f0-9]{12,32}$/.test(t.ownTransferId)) {
+      tx.ownTransferId = t.ownTransferId;
+    }
+    if (typeof t.peerId === 'string' && /^xt_[a-f0-9]{16}$/.test(t.peerId)) tx.peerId = t.peerId;
+    if (t.peerChannel === 'relay' || t.peerChannel === 'github') tx.peerChannel = t.peerChannel;
+    if (t.peerDelivery === 'delivered' || t.peerDelivery === 'pending' || t.peerDelivery === 'failed') {
+      tx.peerDelivery = t.peerDelivery;
+    }
+    if (typeof t.peerTransferId === 'string' && /^tr_[a-f0-9]{16,32}$/.test(t.peerTransferId)) {
+      tx.peerTransferId = t.peerTransferId;
+    }
+    if (typeof t.peerDeliveredAt === 'string') {
+      const pdMs = new Date(t.peerDeliveredAt).getTime();
+      if (Number.isFinite(pdMs)) tx.peerDeliveredAt = new Date(pdMs).toISOString();
     }
     // Native Buy & Sell (onramp) metadata. Only meaningful on confirmed
     // buy/sell transactions; older backups without these fields are unchanged.
@@ -337,6 +473,34 @@ function normalizeState(parsed) {
     }
     transactions.push(tx);
   }
+  // Same-wallet portfolio transfers are stored as two transactions (outgoing
+  // on the source portfolio, incoming on the destination portfolio) sharing
+  // one txId. Native Exodus detects the counterpart transaction in another
+  // portfolio account by matching txId with the opposite sent direction, which
+  // is what renders the portfolio icon + name tooltip. Older states generated
+  // independent random txIds per side; link those legacy pairs here so their
+  // history entries get the same native icon.
+  for (const tx of transactions) {
+    if (tx.kind !== 'own' || !tx.ownTransferId || tx.direction !== 'in') continue;
+    const out = transactions.find(o =>
+      o !== tx &&
+      o.direction === 'out' &&
+      o.walletAccount !== tx.walletAccount &&
+      o.assetName === tx.assetName &&
+      o.amount === tx.amount &&
+      o.from === tx.from &&
+      o.to === tx.to &&
+      o.date === tx.date &&
+      (o.ownTransferId === tx.ownTransferId || !o.ownTransferId)
+    );
+    if (!out) continue;
+    if (!out.ownTransferId) out.ownTransferId = tx.ownTransferId;
+    const shared = out.txId || tx.txId;
+    if (shared) {
+      out.txId = shared;
+      tx.txId = shared;
+    }
+  }
   // Scheduled (delayed) buys waiting to execute. Older backups load with none.
   const scheduledBuys = [];
   if (Array.isArray(parsed.scheduledBuys)) {
@@ -350,8 +514,11 @@ function normalizeState(parsed) {
       const createdMs = new Date(sb.createdAt).getTime();
       const dueMs = new Date(sb.dueAt).getTime();
       if (!assetName || !(usd > 0) || !(units > 0) || !Number.isFinite(createdMs) || !Number.isFinite(dueMs)) continue;
+      const walletAccount = normalizeWalletAccountName(sb.walletAccount);
+      if (walletAccount !== 'exodus_0') ensureExtraAccount(walletAccount);
       scheduledBuys.push({
         id: typeof sb.id === 'string' && sb.id ? sb.id.slice(0, 80) : 'sb_' + randHex(8),
+        walletAccount,
         assetName,
         usd,
         units,
@@ -361,13 +528,45 @@ function normalizeState(parsed) {
       });
     }
   }
+  // Same-wallet portfolio-to-portfolio sends wait the same short delivery
+  // delay as peer transfers before appearing as Receiving... on the target
+  // portfolio. Persisting the short queue keeps a quit during that window
+  // from dropping the delivery.
+  const ownTransfers = [];
+  if (Array.isArray(parsed.ownTransfers)) {
+    for (const ot of parsed.ownTransfers) {
+      if (ownTransfers.length >= 500) break;
+      if (!ot || typeof ot !== 'object') continue;
+      const assetName = normalizeAssetName(ot.assetName);
+      const amount = roundAmount(ot.amount);
+      const deliverMs = new Date(ot.deliverAfter).getTime();
+      const dateMs = new Date(ot.date).getTime();
+      if (!assetName || !(amount > 0) || !Number.isFinite(deliverMs)) continue;
+      const fromWalletAccount = normalizeWalletAccountName(ot.fromWalletAccount);
+      const toWalletAccount = normalizeWalletAccountName(ot.toWalletAccount);
+      if (toWalletAccount !== 'exodus_0') ensureExtraAccount(toWalletAccount);
+      ownTransfers.push({
+        id: typeof ot.id === 'string' && /^ot_[a-f0-9]{12,32}$/.test(ot.id) ? ot.id : 'ot_' + randHex(12),
+        txId: typeof ot.txId === 'string' ? ot.txId.slice(0, 160) : '',
+        fromWalletAccount,
+        toWalletAccount,
+        fromAddress: typeof ot.fromAddress === 'string' ? stripSimulatedLabel(ot.fromAddress).slice(0, 160) : '',
+        toAddress: typeof ot.toAddress === 'string' ? stripSimulatedLabel(ot.toAddress).slice(0, 160) : '',
+        assetName,
+        amount,
+        note: typeof ot.note === 'string' ? stripSimulatedLabel(ot.note).slice(0, 200) : '',
+        date: new Date(Number.isFinite(dateMs) ? dateMs : nowMs).toISOString(),
+        deliverAfter: new Date(deliverMs).toISOString()
+      });
+    }
+  }
   const createdFallback = typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString();
   let walletCreatedAt = createdFallback;
   if (parsed.walletCreatedAt !== undefined) {
     const wcMs = new Date(parsed.walletCreatedAt).getTime();
     if (Number.isFinite(wcMs)) walletCreatedAt = new Date(wcMs).toISOString();
   }
-  return {
+  const state = {
     version: 2,
     createdAt: createdFallback,
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -378,6 +577,9 @@ function normalizeState(parsed) {
     transactions,
     scheduledBuys
   };
+  if (Object.keys(extraAccounts).length) state.accounts = extraAccounts;
+  if (ownTransfers.length) state.ownTransfers = ownTransfers;
+  return state;
 }
 
 function readState() {
@@ -441,6 +643,1779 @@ function assertIsolated() {
     return false;
   }
   return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Peer registry (private GitHub + local same-PC relay)                        */
+/* ------------------------------------------------------------------------- */
+
+// Profiles publish their public receive addresses to a private registry
+// repository so the native Send address field can recognise another Exodus
+// Test user. A shared folder on the same PC is used as a zero-setup fallback.
+const PEER_GITHUB_REPO_DEFAULT = 'junoooo1/exodus-test-registry';
+const PEER_GITHUB_BRANCH_DEFAULT = 'main';
+const PEER_ID_RE = /^xt_[a-f0-9]{16}$/;
+const TRANSFER_ID_RE = /^tr_[a-f0-9]{16,32}$/;
+const PEER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const PEER_BRANCH_RE = /^[A-Za-z0-9._\/-]{1,100}$/;
+const PEER_MAX_ACCOUNTS = 100;
+const PEER_MAX_ADDRESSES = 500;
+const PEER_MAX_TOTAL_ADDRESSES = 5000;
+const PEER_MAX_PROCESSED = 5000;
+const PEER_MAX_NAME = 48;
+const GH_MAX_RESPONSE = 8 * 1024 * 1024;
+const GH_REFRESH_AUTH_MS = 15e3;
+const GH_REFRESH_ANON_MS = 5 * 60e3;
+const GH_AUTH_POSITIVE_MS = 10 * 60e3;
+const GH_AUTH_NEGATIVE_MS = 2 * 60e3;
+
+let peerIdentity = null;
+let networkCache = null;
+let relayPeers = {};
+let localRelay = { dir: '', peers: {}, lastPollAt: 0, available: false, lastError: '' };
+let networkRev = 0;
+let networkLastSig = '';
+let networkSync = {
+  refreshing: false,
+  publishing: false,
+  lastRefreshAt: 0,
+  lastRefreshOk: false,
+  lastRefreshError: '',
+  lastPublishAt: 0,
+  lastPublishOk: false,
+  lastPublishError: ''
+};
+let ghAuthCache = { token: '', source: 'none', expiresAt: 0 };
+let ghQueue = Promise.resolve();
+let githubRefreshQueued = false;
+let githubPublishQueued = false;
+let githubPublishForce = false;
+let relayTimer = null;
+let relayDeliverTimer = null;
+let githubTimer = null;
+let githubDeliverTimer = null;
+let lastGithubFocusTrigger = 0;
+let simUpdater = null;
+
+function sanitizePeerName(value, fallback) {
+  const s = String(value == null ? '' : value)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, PEER_MAX_NAME);
+  return s || (fallback || '');
+}
+
+function orderedPeerAddresses(addresses) {
+  const out = {};
+  const input = addresses && typeof addresses === 'object' && !Array.isArray(addresses) ? addresses : {};
+  for (const key of Object.keys(input).sort()) out[key] = input[key];
+  return out;
+}
+
+function orderedPeerAccounts(accounts) {
+  const out = {};
+  const input = accounts && typeof accounts === 'object' && !Array.isArray(accounts) ? accounts : {};
+  const keys = Object.keys(input).filter(k => WALLET_ACCOUNT_RE.test(k));
+  keys.sort((a, b) => {
+    const ia = Number(a.slice(7)) || 0;
+    const ib = Number(b.slice(7)) || 0;
+    return ia - ib || a.localeCompare(b);
+  });
+  for (const key of keys) out[key] = input[key];
+  return out;
+}
+
+function normalizePeerAddressMap(raw, limit) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : PEER_MAX_ADDRESSES;
+  let count = 0;
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    if (count >= max) break;
+    const key = normalizeAssetName(rawKey);
+    if (!key || key === 'cash_usd') continue;
+    if (typeof rawValue !== 'string') continue;
+    const address = rawValue.trim();
+    if (address.length < 6 || address.length > 240 || !/^[\x20-\x7e]+$/.test(address)) continue;
+    if (!(key in out)) count++;
+    out[key] = address;
+  }
+  return orderedPeerAddresses(out);
+}
+
+function defaultPeerAccountLabel(id, index) {
+  return index === 0 ? 'Exodus' : 'Portfolio ' + index;
+}
+
+function makePeerAccount(id, raw) {
+  const indexFromId = Number(String(id).slice(7)) || 0;
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const idxRaw = Number(src.index);
+  const index = Number.isFinite(idxRaw) && idxRaw >= 0 && idxRaw <= 1000000 ? Math.floor(idxRaw) : indexFromId;
+  const label = sanitizePeerName(src.label, '') || defaultPeerAccountLabel(id, index);
+  const addresses = normalizePeerAddressMap(src.addresses, PEER_MAX_ADDRESSES);
+  return { id, label: label.slice(0, PEER_MAX_NAME), index, addresses };
+}
+
+function countPeerAddresses(accounts) {
+  let total = 0;
+  for (const acct of Object.values(accounts || {})) {
+    total += Object.keys((acct && acct.addresses) || {}).length;
+  }
+  return total;
+}
+
+function defaultPeerName() {
+  return 'Exodus Test User ' + String(crypto.randomInt(1000, 10000));
+}
+
+function newPeerIdentity() {
+  const nowIso = new Date().toISOString();
+  return {
+    version: 1,
+    peerId: 'xt_' + randHex(8),
+    name: defaultPeerName(),
+    addresses: {},
+    accounts: {
+      exodus_0: { id: 'exodus_0', label: 'Exodus', index: 0, addresses: {} }
+    },
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    processedTransfers: [],
+    sync: { publishedHash: '', selfSha: '', publishedAt: '' }
+  };
+}
+
+function normalizePeerIdentity(parsed) {
+  const base = newPeerIdentity();
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) return base;
+  const peerId = typeof parsed.peerId === 'string' && PEER_ID_RE.test(parsed.peerId) ? parsed.peerId : base.peerId;
+  const name = sanitizePeerName(parsed.name, '') || defaultPeerName();
+  const accounts = {};
+  if (parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+    let total = 0;
+    let acctCount = 0;
+    for (const [rawId, rawAcct] of Object.entries(parsed.accounts)) {
+      const id = String(rawId || '');
+      if (!WALLET_ACCOUNT_RE.test(id)) continue;
+      if (acctCount >= PEER_MAX_ACCOUNTS) break;
+      const acct = makePeerAccount(id, rawAcct);
+      const size = Object.keys(acct.addresses).length;
+      if (total + size > PEER_MAX_TOTAL_ADDRESSES) {
+        const allowed = Math.max(0, PEER_MAX_TOTAL_ADDRESSES - total);
+        const trimmed = {};
+        for (const key of Object.keys(acct.addresses).slice(0, allowed)) trimmed[key] = acct.addresses[key];
+        acct.addresses = trimmed;
+      }
+      total += Object.keys(acct.addresses).length;
+      accounts[id] = acct;
+      acctCount++;
+    }
+  }
+  if (!accounts.exodus_0) {
+    accounts.exodus_0 = { id: 'exodus_0', label: 'Exodus', index: 0, addresses: {} };
+  }
+  // Legacy identities stored only a flat asset -> raw address map. It is the
+  // exodus_0 portfolio, so merge it into the exodus_0 account and keep the
+  // flat `addresses` field as a mirror for older readers.
+  const flat = normalizePeerAddressMap(parsed.addresses, PEER_MAX_ADDRESSES);
+  const ex0 = accounts.exodus_0;
+  let totalWithoutEx0 = countPeerAddresses(accounts) - Object.keys(ex0.addresses).length;
+  for (const [asset, address] of Object.entries(flat)) {
+    if (asset in ex0.addresses) continue;
+    if (totalWithoutEx0 + Object.keys(ex0.addresses).length >= PEER_MAX_TOTAL_ADDRESSES) break;
+    ex0.addresses[asset] = address;
+  }
+  ex0.addresses = orderedPeerAddresses(ex0.addresses);
+  const orderedAccounts = orderedPeerAccounts(accounts);
+  const addresses = orderedPeerAddresses(orderedAccounts.exodus_0.addresses);
+  const createdMs = new Date(parsed.createdAt).getTime();
+  const updatedMs = new Date(parsed.updatedAt).getTime();
+  const createdAt = Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : base.createdAt;
+  const updatedAt = Number.isFinite(updatedMs) ? new Date(updatedMs).toISOString() : createdAt;
+  const processedTransfers = [];
+  const seen = new Set();
+  if (Array.isArray(parsed.processedTransfers)) {
+    for (const id of parsed.processedTransfers) {
+      if (processedTransfers.length >= PEER_MAX_PROCESSED) break;
+      if (typeof id !== 'string' || !TRANSFER_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      processedTransfers.push(id);
+    }
+  }
+  const syncRaw = parsed.sync && typeof parsed.sync === 'object' && !Array.isArray(parsed.sync) ? parsed.sync : {};
+  const publishedHash = typeof syncRaw.publishedHash === 'string' && /^[a-f0-9]{64}$/.test(syncRaw.publishedHash)
+    ? syncRaw.publishedHash : '';
+  const selfSha = typeof syncRaw.selfSha === 'string' ? syncRaw.selfSha.slice(0, 80) : '';
+  const publishedAt = typeof syncRaw.publishedAt === 'string' && Number.isFinite(new Date(syncRaw.publishedAt).getTime())
+    ? new Date(syncRaw.publishedAt).toISOString() : '';
+  return {
+    version: 1,
+    peerId,
+    name,
+    addresses,
+    accounts: orderedAccounts,
+    createdAt,
+    updatedAt,
+    processedTransfers,
+    sync: { publishedHash, selfSha, publishedAt }
+  };
+}
+
+function writeJsonAtomic(file, obj) {
+  let tmp = '';
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    tmp = file + '.' + process.pid + '.' + randHex(4) + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch (e) { /* ignore */ } }
+    throw err;
+  }
+}
+
+function savePeerIdentity(identity) {
+  peerIdentity = identity;
+  try {
+    writeJsonAtomic(IDENTITY_FILE, identity);
+  } catch (err) {
+    console.error('[Exodus Test] could not save peer identity:', errMsg(err));
+  }
+  return identity;
+}
+
+function loadPeerIdentity() {
+  if (peerIdentity) return peerIdentity;
+  let parsed = null;
+  try { parsed = readJsonFile(IDENTITY_FILE); } catch (err) { parsed = null; }
+  const normalized = normalizePeerIdentity(parsed);
+  peerIdentity = normalized;
+  try { writeJsonAtomic(IDENTITY_FILE, normalized); } catch (err) {
+    console.error('[Exodus Test] could not write peer identity:', errMsg(err));
+  }
+  return peerIdentity;
+}
+
+function getPeerIdentity() {
+  return peerIdentity || loadPeerIdentity();
+}
+
+// The private registry publishes each profile's raw receive addresses together
+// with their one-way SHA-256 digests, grouped by native portfolio
+// (`exodus_0`, `exodus_1`, ...). Only public receive addresses are ever
+// uploaded; private keys, seeds and fusion profile data stay local.
+function normalizePeerAddressForHash(address) {
+  const s = String(address == null ? '' : address).trim();
+  if (!s) return '';
+  return addressCaseInsensitive(s) ? s.toLowerCase() : s;
+}
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+function hashPeerAddress(address) {
+  const norm = normalizePeerAddressForHash(address);
+  if (!norm) return '';
+  return sha256Hex('exodus-test:address:v1:' + norm);
+}
+
+function buildPeerAddressHashes(addresses) {
+  const out = {};
+  const src = addresses && typeof addresses === 'object' && !Array.isArray(addresses) ? addresses : {};
+  for (const key of Object.keys(src).sort()) {
+    const asset = normalizeAssetName(key);
+    if (!asset || asset === 'cash_usd') continue;
+    const hash = hashPeerAddress(src[key]);
+    if (hash && /^[a-f0-9]{64}$/.test(hash)) out[asset] = hash;
+  }
+  return out;
+}
+
+// Nested per-account raw receive addresses for an identity / accounts object /
+// nested addresses map. Only public addresses are included.
+function buildPeerAddressesByAccount(source) {
+  let accounts = null;
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    if (source.accounts && typeof source.accounts === 'object' && !Array.isArray(source.accounts)) {
+      accounts = source.accounts;
+    } else if (Object.keys(source).some(k => WALLET_ACCOUNT_RE.test(k))) {
+      accounts = source;
+    }
+  }
+  const out = {};
+  if (accounts) {
+    let total = 0;
+    for (const [rawAcct, rawData] of Object.entries(accounts)) {
+      const acct = String(rawAcct || '');
+      if (!WALLET_ACCOUNT_RE.test(acct) || Object.keys(out).length >= PEER_MAX_ACCOUNTS) continue;
+      const rawAddresses = rawData && typeof rawData === 'object' && !Array.isArray(rawData) &&
+        rawData.addresses && typeof rawData.addresses === 'object' && !Array.isArray(rawData.addresses)
+        ? rawData.addresses
+        : rawData;
+      const allowed = Math.max(0, Math.min(PEER_MAX_ADDRESSES, PEER_MAX_TOTAL_ADDRESSES - total));
+      const addresses = normalizePeerAddressMap(rawAddresses, allowed);
+      const size = Object.keys(addresses).length;
+      total += size;
+      if (size) out[acct] = addresses;
+    }
+  }
+  if (!Object.keys(out).length && source && typeof source === 'object' && !Array.isArray(source) &&
+    source.addresses && typeof source.addresses === 'object' && !Array.isArray(source.addresses)) {
+    const flat = normalizePeerAddressMap(source.addresses, PEER_MAX_ADDRESSES);
+    if (Object.keys(flat).length) out.exodus_0 = flat;
+  }
+  return orderedPeerAccounts(out);
+}
+
+function buildPeerAddressHashesByAccount(addressesByAccount) {
+  const out = {};
+  const src = addressesByAccount && typeof addressesByAccount === 'object' && !Array.isArray(addressesByAccount)
+    ? addressesByAccount
+    : {};
+  for (const acct of Object.keys(orderedPeerAccounts(src))) {
+    const hashes = buildPeerAddressHashes(src[acct]);
+    if (Object.keys(hashes).length) out[acct] = hashes;
+  }
+  return orderedPeerAccounts(out);
+}
+
+function identityHasAddresses(identity) {
+  return Object.keys(buildPeerAddressesByAccount(identity)).length > 0;
+}
+
+function normalizePeerAddressHashes(raw, limit) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : PEER_MAX_ADDRESSES;
+  let count = 0;
+  for (const [rawKey, rawHash] of Object.entries(raw)) {
+    if (count >= max) break;
+    const key = normalizeAssetName(rawKey);
+    if (!key || key === 'cash_usd') continue;
+    if (typeof rawHash !== 'string' || !/^[a-f0-9]{64}$/.test(rawHash)) continue;
+    if (!(key in out)) count++;
+    out[key] = rawHash;
+  }
+  return orderedPeerAddresses(out);
+}
+
+function computeTransferToProof(rawToAddress, transfer) {
+  const norm = normalizePeerAddressForHash(rawToAddress);
+  if (!norm || !transfer) return '';
+  return sha256Hex([
+    'exodus-test:to-proof:v1',
+    norm,
+    transfer.id,
+    transfer.toPeerId,
+    transfer.assetName,
+    String(roundAmount(Number(transfer.amount))),
+    transfer.toAddressHash
+  ].join('|'));
+}
+
+// The sender's own address is needed so the recipient's history can show the
+// real From address (like a normal wallet transaction). It is sealed with
+// AES-256-GCM using a key derived from the recipient's raw address + transfer
+// fields, so registry/relay files only ever contain ciphertext; only the
+// intended recipient (who already knows their own raw address) can open it.
+function normalizeTransferSealed(value) {
+  if (typeof value !== 'string') return '';
+  const s = value.trim();
+  return /^v1:[A-Za-z0-9_-]{16}:[A-Za-z0-9_-]{22}:[A-Za-z0-9_-]{8,400}$/.test(s) ? s : '';
+}
+
+function transferFromAddressKey(recipientRawAddress, transfer) {
+  const norm = normalizePeerAddressForHash(recipientRawAddress);
+  if (!norm || !transfer) return null;
+  const parts = [
+    'exodus-test:from-address:v1',
+    norm,
+    transfer.id,
+    transfer.toPeerId,
+    transfer.assetName,
+    String(roundAmount(Number(transfer.amount))),
+    transfer.toAddressHash
+  ];
+  // Bind the 2-second recipient delivery time into the key/AAD when present.
+  // Transfers created before this field existed keep the original key/AAD.
+  if (transfer.deliverAfter) parts.push(transfer.deliverAfter);
+  return crypto.createHash('sha256').update(parts.join('|')).digest();
+}
+
+function transferFromAddressAad(transfer) {
+  const parts = [
+    'exodus-test:from-address-aad:v1',
+    transfer.id,
+    transfer.fromPeerId,
+    transfer.toPeerId,
+    transfer.assetName,
+    String(roundAmount(Number(transfer.amount)))
+  ];
+  if (transfer.deliverAfter) parts.push(transfer.deliverAfter);
+  return parts.join('|');
+}
+
+function sealTransferFromAddress(fromAddress, recipientRawAddress, transfer) {
+  const raw = String(fromAddress || '').trim();
+  if (!raw || raw.length > 240 || !/^[\x20-\x7e]+$/.test(raw)) return '';
+  const key = transferFromAddressKey(recipientRawAddress, transfer);
+  if (!key) return '';
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(transferFromAddressAad(transfer), 'utf8'));
+    const enc = Buffer.concat([cipher.update(raw, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return 'v1:' + iv.toString('base64url') + ':' + tag.toString('base64url') + ':' + enc.toString('base64url');
+  } catch (err) {
+    return '';
+  }
+}
+
+function openTransferFromAddress(sealed, recipientRawAddress, transfer) {
+  const norm = normalizeTransferSealed(sealed);
+  if (!norm || !transfer) return '';
+  try {
+    const parts = norm.split(':');
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const enc = Buffer.from(parts[3], 'base64url');
+    const key = transferFromAddressKey(recipientRawAddress, transfer);
+    if (!key || iv.length !== 12 || tag.length !== 16) return '';
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(transferFromAddressAad(transfer), 'utf8'));
+    decipher.setAuthTag(tag);
+    const raw = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8').trim();
+    if (!raw || raw.length > 240 || !/^[\x20-\x7e]+$/.test(raw)) return '';
+    return raw;
+  } catch (err) {
+    return '';
+  }
+}
+
+function identitySemanticHash(identity) {
+  const record = publicPeerRecord(identity);
+  const payload = JSON.stringify({
+    version: 1,
+    peerId: record.peerId,
+    name: record.name,
+    addresses: record.addresses,
+    addressHashes: record.addressHashes
+  });
+  return sha256Hex(payload);
+}
+
+function orderedNestedPeerMap(nested) {
+  const out = {};
+  const src = nested && typeof nested === 'object' && !Array.isArray(nested) ? nested : {};
+  for (const acct of Object.keys(orderedPeerAccounts(src))) {
+    out[acct] = orderedPeerAddresses(src[acct]);
+  }
+  return out;
+}
+
+function isFlatPeerMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const values = Object.values(raw);
+  return values.length > 0 && values.every(v => typeof v === 'string');
+}
+
+function normalizePeerAccountsMap(raw, valueNormalizer) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let accounts = 0;
+  let total = 0;
+  for (const [rawAcct, rawMap] of Object.entries(raw)) {
+    const acct = String(rawAcct || '');
+    if (!WALLET_ACCOUNT_RE.test(acct) || accounts >= PEER_MAX_ACCOUNTS) continue;
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) continue;
+    const allowed = Math.max(0, Math.min(PEER_MAX_ADDRESSES, PEER_MAX_TOTAL_ADDRESSES - total));
+    const norm = valueNormalizer(rawMap, allowed);
+    const size = Object.keys(norm).length;
+    if (!size) continue;
+    out[acct] = norm;
+    total += size;
+    accounts++;
+  }
+  return orderedPeerAccounts(out);
+}
+
+function publicPeerRecord(identity) {
+  const addresses = buildPeerAddressesByAccount(identity);
+  return {
+    version: 1,
+    peerId: identity.peerId,
+    name: identity.name,
+    addresses,
+    addressHashes: buildPeerAddressHashesByAccount(addresses),
+    updatedAt: identity.updatedAt
+  };
+}
+
+function normalizePeerRecord(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.version !== undefined && raw.version !== 1) return null;
+  const peerId = typeof raw.peerId === 'string' ? raw.peerId.trim() : '';
+  if (!PEER_ID_RE.test(peerId)) return null;
+  const name = sanitizePeerName(raw.name, '');
+  if (!name) return null;
+
+  const addresses = {};
+  if (raw.addresses && typeof raw.addresses === 'object' && !Array.isArray(raw.addresses)) {
+    if (isFlatPeerMap(raw.addresses)) {
+      const flat = normalizePeerAddressMap(raw.addresses);
+      if (Object.keys(flat).length) addresses.exodus_0 = flat;
+    } else {
+      Object.assign(addresses, normalizePeerAccountsMap(raw.addresses, normalizePeerAddressMap));
+    }
+  }
+
+  const addressHashes = {};
+  if (raw.addressHashes && typeof raw.addressHashes === 'object' && !Array.isArray(raw.addressHashes)) {
+    if (isFlatPeerMap(raw.addressHashes)) {
+      // Legacy flat records only carried addressHashes; they belong to exodus_0.
+      const flat = normalizePeerAddressHashes(raw.addressHashes);
+      if (Object.keys(flat).length) addressHashes.exodus_0 = flat;
+    } else {
+      Object.assign(addressHashes, normalizePeerAccountsMap(raw.addressHashes, normalizePeerAddressHashes));
+    }
+  }
+
+  // Every published raw address also has a local digest, so records created
+  // without (or with partial) hashes still support address matching.
+  let hashTotal = 0;
+  for (const map of Object.values(addressHashes)) hashTotal += Object.keys(map).length;
+  for (const acct of Object.keys(orderedPeerAccounts(addresses))) {
+    const computed = buildPeerAddressHashes(addresses[acct]);
+    for (const [asset, hash] of Object.entries(computed)) {
+      if (addressHashes[acct] && addressHashes[acct][asset]) continue;
+      if (hashTotal >= PEER_MAX_TOTAL_ADDRESSES) break;
+      if (!addressHashes[acct]) addressHashes[acct] = {};
+      addressHashes[acct][asset] = hash;
+      hashTotal++;
+    }
+  }
+
+  if (!Object.keys(addresses).length && !Object.keys(addressHashes).length) return null;
+  const updatedMs = new Date(raw.updatedAt).getTime();
+  const updatedAt = Number.isFinite(updatedMs) ? new Date(updatedMs).toISOString() : new Date(0).toISOString();
+  return {
+    version: 1,
+    peerId,
+    name,
+    addresses: orderedNestedPeerMap(addresses),
+    addressHashes: orderedNestedPeerMap(addressHashes),
+    updatedAt
+  };
+}
+
+function markTransferProcessed(transferId) {
+  const identity = getPeerIdentity();
+  if (identity.processedTransfers.indexOf(transferId) !== -1) return false;
+  identity.processedTransfers.push(transferId);
+  if (identity.processedTransfers.length > PEER_MAX_PROCESSED) {
+    identity.processedTransfers.splice(0, identity.processedTransfers.length - PEER_MAX_PROCESSED);
+  }
+  savePeerIdentity(identity);
+  return true;
+}
+
+/* ---- Local same-PC relay ------------------------------------------------- */
+
+function relayPaths() {
+  return {
+    dir: RELAY_DIR,
+    peersDir: path.join(RELAY_DIR, 'peers'),
+    inboxDir: path.join(RELAY_DIR, 'inbox')
+  };
+}
+
+function ensureRelayDirs() {
+  try {
+    const p = relayPaths();
+    fs.mkdirSync(p.peersDir, { recursive: true });
+    fs.mkdirSync(p.inboxDir, { recursive: true });
+    localRelay.available = true;
+    localRelay.lastError = '';
+    return true;
+  } catch (err) {
+    localRelay.available = false;
+    localRelay.lastError = errMsg(err);
+    return false;
+  }
+}
+
+function writeLocalRelaySelf() {
+  const identity = getPeerIdentity();
+  if (!identityHasAddresses(identity)) return false;
+  try {
+    writeJsonAtomic(path.join(relayPaths().peersDir, identity.peerId + '.json'), publicPeerRecord(identity));
+    localRelay.available = true;
+    return true;
+  } catch (err) {
+    localRelay.lastError = errMsg(err);
+    return false;
+  }
+}
+
+function scanRelayPeers() {
+  const out = {};
+  const p = relayPaths();
+  try {
+    if (!fs.existsSync(p.peersDir)) {
+      if (!ensureRelayDirs()) { relayPeers = {}; return; }
+    }
+    localRelay.available = true;
+    const names = fs.readdirSync(p.peersDir);
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const peerId = name.slice(0, -5);
+      if (!PEER_ID_RE.test(peerId)) continue;
+      const rec = normalizePeerRecord(readJsonFile(path.join(p.peersDir, name)));
+      if (!rec || rec.peerId !== peerId) continue;
+      out[peerId] = rec;
+    }
+  } catch (err) {
+    localRelay.available = false;
+    localRelay.lastError = errMsg(err);
+  }
+  relayPeers = out;
+  localRelay.peers = out;
+}
+
+function scheduleRelayDelivery(atMs) {
+  if (!Number.isFinite(atMs) || atMs <= 0) return;
+  const delay = Math.max(25, atMs - Date.now() + 20);
+  if (relayDeliverTimer) clearTimeout(relayDeliverTimer);
+  relayDeliverTimer = setTimeout(function () {
+    relayDeliverTimer = null;
+    try { pollLocalRelay(); } catch (err) {
+      console.error('[Exodus Test] local relay deferred delivery failed:', errMsg(err));
+    }
+  }, delay);
+  try {
+    if (relayDeliverTimer && typeof relayDeliverTimer.unref === 'function') relayDeliverTimer.unref();
+  } catch (err) { /* ignore */ }
+}
+
+function processRelayInbox() {
+  const identity = getPeerIdentity();
+  const dir = path.join(relayPaths().inboxDir, identity.peerId);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (err) { return 0; }
+  let applied = 0;
+  let nextDeliverAt = 0;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const transferId = name.slice(0, -5);
+    if (!TRANSFER_ID_RE.test(transferId)) continue;
+    const file = path.join(dir, name);
+    const raw = readJsonFile(file);
+    let terminal = true;
+    let deferredAt = 0;
+    try {
+      const result = applyIncomingPeerTransfer(raw, 'relay');
+      if (result && result.status === 'applied') applied++;
+      terminal = !result || result.terminal !== false;
+      if (result && result.status === 'deferred' && Number.isFinite(result.deliverAfterMs)) {
+        deferredAt = result.deliverAfterMs;
+      }
+    } catch (err) {
+      console.error('[Exodus Test] local relay transfer failed:', errMsg(err));
+      terminal = false;
+    }
+    if (terminal) {
+      try { fs.unlinkSync(file); } catch (err) { /* already gone */ }
+    } else if (deferredAt && (!nextDeliverAt || deferredAt < nextDeliverAt)) {
+      nextDeliverAt = deferredAt;
+    }
+  }
+  if (nextDeliverAt) scheduleRelayDelivery(nextDeliverAt);
+  return applied;
+}
+
+function pollLocalRelay() {
+  scanRelayPeers();
+  localRelay.lastPollAt = Date.now();
+  try { processRelayInbox(); } catch (err) {
+    console.error('[Exodus Test] local relay inbox check failed:', errMsg(err));
+  }
+  broadcastNetwork();
+}
+
+/* ---- GitHub registry API ------------------------------------------------- */
+
+function normalizeGithubRepo(value) {
+  const s = String(value || '').trim();
+  return PEER_REPO_RE.test(s) ? s : PEER_GITHUB_REPO_DEFAULT;
+}
+
+function getGithubConfig() {
+  const enabled = String(process.env.EXODUS_TEST_GITHUB_SYNC || '') !== '0';
+  const repo = normalizeGithubRepo(process.env.EXODUS_TEST_GITHUB_REPO || PEER_GITHUB_REPO_DEFAULT);
+  let branch = String(process.env.EXODUS_TEST_GITHUB_BRANCH || PEER_GITHUB_BRANCH_DEFAULT).trim();
+  if (!PEER_BRANCH_RE.test(branch) || branch.indexOf('..') !== -1) branch = PEER_GITHUB_BRANCH_DEFAULT;
+  return { enabled, repo, branch };
+}
+
+function cleanGithubToken(value) {
+  let s = String(value == null ? '' : value).trim();
+  s = s.replace(/^Bearer\s+/i, '').replace(/^token\s+/i, '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) s = s.slice(1, -1).trim();
+  return s;
+}
+
+function readConfiguredGithubToken() {
+  const envToken = process.env.EXODUS_TEST_GITHUB_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  if (envToken && String(envToken).trim()) {
+    const token = cleanGithubToken(envToken);
+    if (token) return { token, source: 'env' };
+  }
+  try {
+    const raw = fs.readFileSync(path.join(STATE_DIR, 'github-token.txt'), 'utf8');
+    const line = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean);
+    const token = line ? cleanGithubToken(line) : '';
+    if (token) return { token, source: 'token-file' };
+  } catch (err) { /* no token file */ }
+  return null;
+}
+
+function gitCredentialFill() {
+  return new Promise(resolve => {
+    let done = false;
+    let child = null;
+    let out = '';
+    let timer = null;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try { if (child && !child.killed) child.kill(); } catch (err) { /* ignore */ }
+      resolve(value || '');
+    };
+    try {
+      child = spawn('git', ['credential', 'fill'], {
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    } catch (err) {
+      resolve('');
+      return;
+    }
+    timer = setTimeout(() => finish(''), 3500);
+    child.on('error', () => finish(''));
+    child.stderr.on('data', () => { /* discard */ });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      if (out.length > 8192) out = out.slice(0, 8192);
+    });
+    child.on('close', () => {
+      if (done) return;
+      const match = /^password=(.+)$/m.exec(out);
+      finish(match ? cleanGithubToken(match[1]) : '');
+    });
+    try {
+      if (child.stdin) {
+        child.stdin.on('error', () => { /* git may exit before reading */ });
+        child.stdin.write('protocol=https\nhost=github.com\n\n');
+        child.stdin.end();
+      }
+    } catch (err) { /* handled by timeout / close */ }
+  });
+}
+
+async function resolveGithubAuth() {
+  const configured = readConfiguredGithubToken();
+  if (configured) {
+    ghAuthCache = { token: configured.token, source: configured.source, expiresAt: Date.now() + GH_AUTH_POSITIVE_MS };
+    return { token: configured.token, source: configured.source };
+  }
+  if (Date.now() < ghAuthCache.expiresAt) {
+    return { token: ghAuthCache.token, source: ghAuthCache.source };
+  }
+  const token = await gitCredentialFill();
+  if (token) {
+    ghAuthCache = { token, source: 'git-credential', expiresAt: Date.now() + GH_AUTH_POSITIVE_MS };
+    return { token, source: 'git-credential' };
+  }
+  ghAuthCache = { token: '', source: 'none', expiresAt: Date.now() + GH_AUTH_NEGATIVE_MS };
+  return { token: '', source: 'none' };
+}
+
+function currentAuthStatus() {
+  const configured = readConfiguredGithubToken();
+  if (configured) return { authenticated: true, authSource: configured.source };
+  if (ghAuthCache.token && Date.now() < ghAuthCache.expiresAt) {
+    return { authenticated: true, authSource: ghAuthCache.source };
+  }
+  return { authenticated: false, authSource: 'none' };
+}
+
+function httpsJson(method, url, headers, bodyObj, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    let bodyText = null;
+    if (bodyObj !== undefined && bodyObj !== null) bodyText = JSON.stringify(bodyObj);
+    let req;
+    try {
+      req = https.request(url, {
+        method: method || 'GET',
+        headers: {
+          accept: 'application/vnd.github+json',
+          'accept-encoding': 'identity',
+          'user-agent': 'ExodusTest/1.1-peer-registry',
+          ...(bodyText !== null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bodyText) } : {}),
+          ...(headers || {})
+        }
+      }, res => {
+        const chunks = [];
+        let total = 0;
+        res.on('data', chunk => {
+          total += chunk.length;
+          if (total > GH_MAX_RESPONSE) {
+            try { res.destroy(new Error('GitHub API response too large')); } catch (err) { /* ignore */ }
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = text ? JSON.parse(text) : null; } catch (err) { /* not JSON */ }
+          done(resolve, { status: res.statusCode, headers: res.headers, json, text });
+        });
+        res.on('error', err => done(reject, err));
+      });
+    } catch (err) {
+      done(reject, err);
+      return;
+    }
+    req.setTimeout(timeoutMs || 12000, () => {
+      try { req.destroy(new Error('GitHub request timed out')); } catch (err) { /* ignore */ }
+    });
+    req.on('error', err => done(reject, err));
+    if (bodyText !== null) req.write(bodyText);
+    req.end();
+  });
+}
+
+function describeGithubHttpError(res) {
+  const status = res.status;
+  const jsonMsg = res.json && typeof res.json.message === 'string' ? res.json.message : '';
+  const msg = jsonMsg || String(res.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  if (status === 401) return 'GitHub rejected the saved credentials (401).';
+  if (status === 403) {
+    const remaining = res.headers && res.headers['x-ratelimit-remaining'];
+    if (/rate limit/i.test(msg) || remaining === '0') {
+      return 'GitHub API rate limit reached. Try again later or add a token.';
+    }
+    return 'GitHub denied access (403)' + (msg ? ': ' + msg : '. Check the token permissions.');
+  }
+  if (status === 404) return 'GitHub repository or branch not found (404).';
+  if (status === 409 || status === 422) {
+    return 'GitHub registry conflict (' + status + ')' + (msg ? ': ' + msg : '.');
+  }
+  return 'GitHub API error ' + status + (msg ? ': ' + msg : '');
+}
+
+function friendlyGithubError(err) {
+  if (!err) return 'GitHub request failed';
+  if (err.statusCode) return err.message || ('GitHub API error ' + err.statusCode);
+  return errMsg(err) || 'GitHub request failed';
+}
+
+async function githubApi(method, apiPath, options) {
+  const opts = options || {};
+  const auth = opts.auth !== undefined ? opts.auth : await resolveGithubAuth();
+  const token = auth && auth.token ? auth.token : '';
+  const send = async mode => {
+    const headers = { ...(opts.headers || {}) };
+    if (token) {
+      headers.authorization = mode === 'basic'
+        ? 'Basic ' + Buffer.from('x-access-token:' + token, 'utf8').toString('base64')
+        : 'Bearer ' + token;
+    }
+    return httpsJson(method, 'https://api.github.com' + apiPath, headers, opts.body, opts.timeoutMs || 12000);
+  };
+  let mode = token && token.indexOf(':') !== -1 ? 'basic' : 'bearer';
+  let res = await send(mode);
+  if (res.status === 401 && token && mode === 'bearer') {
+    mode = 'basic';
+    res = await send(mode);
+  }
+  if (res.status >= 200 && res.status < 300) return res;
+  if (res.status === 401 && auth && auth.source === 'git-credential') ghAuthCache.expiresAt = 0;
+  const err = new Error(describeGithubHttpError(res));
+  err.statusCode = res.status;
+  err.githubMessage = res.json && typeof res.json.message === 'string' ? res.json.message : '';
+  throw err;
+}
+
+function githubContentsApi(repoPath) {
+  const cfg = getGithubConfig();
+  const encodedPath = String(repoPath).split('/').filter(Boolean).map(encodeURIComponent).join('/');
+  return '/repos/' + cfg.repo + '/contents/' + encodedPath;
+}
+
+async function githubListDir(repoPath) {
+  const cfg = getGithubConfig();
+  const api = githubContentsApi(repoPath) + '?ref=' + encodeURIComponent(cfg.branch);
+  try {
+    const res = await githubApi('GET', api);
+    if (!Array.isArray(res.json)) return [];
+    return res.json
+      .filter(it => it && it.type === 'file' && typeof it.name === 'string' && typeof it.sha === 'string')
+      .map(it => ({ name: it.name, path: it.path, sha: it.sha, size: Number(it.size) || 0 }));
+  } catch (err) {
+    if (err.statusCode === 404) return [];
+    throw err;
+  }
+}
+
+async function githubGetFile(repoPath) {
+  const cfg = getGithubConfig();
+  const api = githubContentsApi(repoPath) + '?ref=' + encodeURIComponent(cfg.branch);
+  try {
+    const res = await githubApi('GET', api);
+    const json = res.json;
+    if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
+    let data = null;
+    if (typeof json.content === 'string' && json.content) {
+      try {
+        data = JSON.parse(Buffer.from(json.content.replace(/\s+/g, ''), 'base64').toString('utf8'));
+      } catch (err) { data = null; }
+    }
+    return { sha: typeof json.sha === 'string' ? json.sha : '', data };
+  } catch (err) {
+    if (err.statusCode === 404) return null;
+    throw err;
+  }
+}
+
+async function githubPutFile(repoPath, obj, message, sha) {
+  const cfg = getGithubConfig();
+  const body = {
+    message: String(message || 'Update Exodus Test peer registry'),
+    content: Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8').toString('base64'),
+    branch: cfg.branch
+  };
+  if (sha) body.sha = sha;
+  const res = await githubApi('PUT', githubContentsApi(repoPath), { body });
+  return res.json || {};
+}
+
+async function githubDeleteFile(repoPath, sha, message) {
+  const cfg = getGithubConfig();
+  try {
+    await githubApi('DELETE', githubContentsApi(repoPath), {
+      body: {
+        message: String(message || 'Remove processed Exodus Test peer transfer'),
+        sha,
+        branch: cfg.branch
+      }
+    });
+    return true;
+  } catch (err) {
+    if (err.statusCode === 404) return true;
+    throw err;
+  }
+}
+
+async function lookupRemoteFileSha(repoPath) {
+  const parts = String(repoPath).split('/');
+  const base = parts.pop();
+  const dir = parts.join('/');
+  try {
+    const items = await githubListDir(dir);
+    const hit = items.find(it => it.name === base);
+    if (hit && hit.sha) return hit.sha;
+  } catch (err) { /* try file lookup below */ }
+  try {
+    const file = await githubGetFile(repoPath);
+    return file && file.sha ? file.sha : '';
+  } catch (err) {
+    return '';
+  }
+}
+
+function loadNetworkCache() {
+  const cfg = getGithubConfig();
+  const raw = readJsonFile(NETWORK_CACHE_FILE);
+  networkCache = {
+    version: 1,
+    repo: cfg.repo,
+    branch: cfg.branch,
+    githubPeers: {},
+    remoteSelfSha: '',
+    inboxSeen: {}
+  };
+  if (!raw || typeof raw !== 'object' || raw.version !== 1 || raw.repo !== cfg.repo || raw.branch !== cfg.branch) {
+    return;
+  }
+  if (raw.githubPeers && typeof raw.githubPeers === 'object' && !Array.isArray(raw.githubPeers)) {
+    for (const [peerId, entry] of Object.entries(raw.githubPeers).slice(0, PEER_MAX_ADDRESSES)) {
+      if (!PEER_ID_RE.test(peerId) || !entry || typeof entry !== 'object' || typeof entry.sha !== 'string' || !entry.sha) continue;
+      if (entry.invalid === true) {
+        networkCache.githubPeers[peerId] = { sha: entry.sha, invalid: true };
+      } else {
+        const rec = normalizePeerRecord(entry.data);
+        if (rec && rec.peerId === peerId) networkCache.githubPeers[peerId] = { sha: entry.sha, data: rec };
+      }
+    }
+  }
+  if (typeof raw.remoteSelfSha === 'string') networkCache.remoteSelfSha = raw.remoteSelfSha;
+  if (raw.inboxSeen && typeof raw.inboxSeen === 'object' && !Array.isArray(raw.inboxSeen)) {
+    for (const [transferId, sha] of Object.entries(raw.inboxSeen).slice(-PEER_MAX_PROCESSED)) {
+      if (TRANSFER_ID_RE.test(transferId) && typeof sha === 'string' && sha) networkCache.inboxSeen[transferId] = sha;
+    }
+  }
+}
+
+function saveNetworkCache() {
+  if (!networkCache) return;
+  try { writeJsonAtomic(NETWORK_CACHE_FILE, networkCache); } catch (err) {
+    console.error('[Exodus Test] network cache write failed:', errMsg(err));
+  }
+}
+
+function enqueueGithubTask(task) {
+  const run = ghQueue.then(task, task);
+  ghQueue = run.catch(() => { /* keep the queue alive */ });
+  return run;
+}
+
+function queueGithubRefresh(force) {
+  const cfg = getGithubConfig();
+  if (!cfg.enabled) return Promise.resolve(false);
+  if (githubRefreshQueued) return ghQueue;
+  githubRefreshQueued = true;
+  return enqueueGithubTask(async () => {
+    githubRefreshQueued = false;
+    try {
+      return await doGithubRefresh();
+    } catch (err) {
+      networkSync.lastRefreshAt = Date.now();
+      networkSync.lastRefreshOk = false;
+      networkSync.lastRefreshError = friendlyGithubError(err);
+      broadcastNetwork();
+      return false;
+    }
+  });
+}
+
+function queueGithubPublish(force) {
+  const cfg = getGithubConfig();
+  if (!cfg.enabled) return Promise.resolve(false);
+  if (force) githubPublishForce = true;
+  if (githubPublishQueued) return ghQueue;
+  githubPublishQueued = true;
+  return enqueueGithubTask(async () => {
+    githubPublishQueued = false;
+    const useForce = githubPublishForce;
+    githubPublishForce = false;
+    try {
+      return await doGithubPublish(useForce);
+    } catch (err) {
+      networkSync.publishing = false;
+      networkSync.lastPublishAt = Date.now();
+      networkSync.lastPublishOk = false;
+      networkSync.lastPublishError = friendlyGithubError(err);
+      broadcastNetwork();
+      return false;
+    }
+  });
+}
+
+async function doGithubRefresh() {
+  const cfg = getGithubConfig();
+  if (!cfg.enabled) return false;
+  networkSync.refreshing = true;
+  broadcastNetwork();
+  let ok = false;
+  let errText = '';
+  let nextInboxDeliverAt = 0;
+  try {
+    const identity = getPeerIdentity();
+    const auth = await resolveGithubAuth();
+    const authed = !!auth.token;
+    const limits = authed ? { peer: 60, inbox: 30, cleanup: 20 } : { peer: 8, inbox: 5, cleanup: 0 };
+
+    // 1) Peer records (including our own remote blob SHA).
+    const peerList = await githubListDir('registry/peers');
+    const newPeers = {};
+    let ownSha = '';
+    let peerDownloads = 0;
+    for (const item of peerList) {
+      if (!item.name.endsWith('.json')) continue;
+      const peerId = item.name.slice(0, -5);
+      if (!PEER_ID_RE.test(peerId)) continue;
+      if (peerId === identity.peerId) { ownSha = item.sha; continue; }
+      const cached = networkCache.githubPeers[peerId];
+      if (cached && cached.sha === item.sha && (cached.invalid || cached.data)) {
+        newPeers[peerId] = cached;
+        continue;
+      }
+      if (peerDownloads >= limits.peer) continue;
+      peerDownloads++;
+      const file = await githubGetFile('registry/peers/' + item.name);
+      const rec = normalizePeerRecord(file && file.data);
+      if (rec && rec.peerId === peerId) newPeers[peerId] = { sha: item.sha, data: rec };
+      else newPeers[peerId] = { sha: item.sha, invalid: true };
+    }
+    networkCache.githubPeers = newPeers;
+    networkCache.remoteSelfSha = ownSha;
+    saveNetworkCache();
+
+    // 2) Our inbox: registry/transfers/<peerId>/.
+    const inboxList = await githubListDir('registry/transfers/' + identity.peerId);
+    let inboxDownloads = 0;
+    const cleanupCandidates = [];
+    for (const item of inboxList) {
+      if (!item.name.endsWith('.json')) continue;
+      const transferId = item.name.slice(0, -5);
+      if (!TRANSFER_ID_RE.test(transferId)) continue;
+      const pathInRepo = 'registry/transfers/' + identity.peerId + '/' + item.name;
+      if (networkCache.inboxSeen[transferId] === item.sha) {
+        cleanupCandidates.push({ pathInRepo, sha: item.sha });
+        continue;
+      }
+      if (inboxDownloads >= limits.inbox) continue;
+      inboxDownloads++;
+      const file = await githubGetFile(pathInRepo);
+      let terminal = false;
+      let deferredAt = 0;
+      try {
+        const result = applyIncomingPeerTransfer(file ? file.data : null, 'github');
+        terminal = !result || result.terminal !== false;
+        if (result && result.status === 'deferred' && Number.isFinite(result.deliverAfterMs)) {
+          deferredAt = result.deliverAfterMs;
+        }
+      } catch (errApply) {
+        console.error('[Exodus Test] incoming GitHub transfer failed:', errMsg(errApply));
+        terminal = false;
+      }
+      if (terminal) {
+        networkCache.inboxSeen[transferId] = item.sha;
+        cleanupCandidates.push({ pathInRepo, sha: item.sha });
+      } else if (deferredAt && (!nextInboxDeliverAt || deferredAt < nextInboxDeliverAt)) {
+        nextInboxDeliverAt = deferredAt;
+      }
+    }
+    if (nextInboxDeliverAt) scheduleGithubDeliveryRefresh(nextInboxDeliverAt);
+    const seenKeys = Object.keys(networkCache.inboxSeen);
+    if (seenKeys.length > PEER_MAX_PROCESSED) {
+      for (const key of seenKeys.slice(0, seenKeys.length - PEER_MAX_PROCESSED)) delete networkCache.inboxSeen[key];
+    }
+    saveNetworkCache();
+
+    // 3) Best-effort remote cleanup of processed / terminal invalid transfers.
+    if (authed && limits.cleanup > 0) {
+      let budget = limits.cleanup;
+      for (const item of cleanupCandidates) {
+        if (budget <= 0) break;
+        budget--;
+        try {
+          await githubDeleteFile(item.pathInRepo, item.sha, 'Remove processed Exodus Test peer transfer');
+        } catch (errDel) { /* retried on a later refresh */ }
+      }
+    }
+    ok = true;
+  } catch (err) {
+    errText = friendlyGithubError(err);
+    console.error('[Exodus Test] GitHub refresh failed:', errText);
+  } finally {
+    networkSync.refreshing = false;
+    networkSync.lastRefreshAt = Date.now();
+    networkSync.lastRefreshOk = ok;
+    networkSync.lastRefreshError = ok ? '' : errText;
+    saveNetworkCache();
+    broadcastNetwork();
+  }
+  return ok;
+}
+
+async function doGithubPublish(force) {
+  const cfg = getGithubConfig();
+  if (!cfg.enabled) return false;
+  const identity = getPeerIdentity();
+  if (!identityHasAddresses(identity)) return false;
+  const hash = identitySemanticHash(identity);
+  const remoteMissing = !networkCache.remoteSelfSha;
+  if (!force && identity.sync.publishedHash === hash && !remoteMissing) return false;
+
+  networkSync.publishing = true;
+  broadcastNetwork();
+  let ok = false;
+  let errText = '';
+  try {
+    const auth = await resolveGithubAuth();
+    if (!auth.token) {
+      errText = 'GitHub write access not configured';
+      return false;
+    }
+    const record = publicPeerRecord(identity);
+    const pathInRepo = 'registry/peers/' + identity.peerId + '.json';
+    const message = 'Update Exodus Test peer ' + identity.peerId;
+    let saved = null;
+    try {
+      saved = await githubPutFile(pathInRepo, record, message, networkCache.remoteSelfSha || '');
+    } catch (errPut) {
+      if (errPut.statusCode === 409 || errPut.statusCode === 422) {
+        const freshSha = await lookupRemoteFileSha(pathInRepo);
+        saved = await githubPutFile(pathInRepo, record, message, freshSha);
+      } else {
+        throw errPut;
+      }
+    }
+    const newSha = saved && saved.content && saved.content.sha
+      ? String(saved.content.sha)
+      : (saved && saved.sha ? String(saved.sha) : '');
+    if (!newSha) throw new Error('GitHub did not return a file SHA.');
+    identity.sync = { publishedHash: hash, selfSha: newSha, publishedAt: new Date().toISOString() };
+    savePeerIdentity(identity);
+    networkCache.remoteSelfSha = newSha;
+    const ownRec = normalizePeerRecord(record);
+    if (ownRec) networkCache.githubPeers[identity.peerId] = { sha: newSha, data: ownRec };
+    saveNetworkCache();
+    ok = true;
+  } catch (err) {
+    errText = friendlyGithubError(err);
+    console.error('[Exodus Test] GitHub publish failed:', errText);
+  } finally {
+    networkSync.publishing = false;
+    networkSync.lastPublishAt = Date.now();
+    networkSync.lastPublishOk = ok;
+    networkSync.lastPublishError = ok ? '' : (errText || 'GitHub publish failed');
+    broadcastNetwork();
+  }
+  return ok;
+}
+
+/* ---- Peer transfers ------------------------------------------------------ */
+
+function normalizeTransferHash(value) {
+  if (typeof value !== 'string') return '';
+  const s = value.trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(s) ? s : '';
+}
+
+function normalizeTransferNote(value) {
+  return String(value == null ? '' : value)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+// Transfer files are public only to wallets that can read the private registry.
+// They carry hashed addresses, a sealed sender address that only the recipient
+// can open, and a proof-of-address that cannot be produced without the
+// recipient's raw address. A reader of the registry cannot recover an address
+// in plaintext or craft a valid transfer to someone they do not have an
+// address for.
+function normalizePeerTransfer(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== 1) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const fromPeerId = typeof raw.fromPeerId === 'string' ? raw.fromPeerId.trim() : '';
+  const toPeerId = typeof raw.toPeerId === 'string' ? raw.toPeerId.trim() : '';
+  if (!TRANSFER_ID_RE.test(id)) return null;
+  if (!PEER_ID_RE.test(fromPeerId) || !PEER_ID_RE.test(toPeerId) || fromPeerId === toPeerId) return null;
+  const fromAddressHash = normalizeTransferHash(raw.fromAddressHash);
+  const fromAddressSealed = normalizeTransferSealed(raw.fromAddressSealed);
+  const toAddressHash = normalizeTransferHash(raw.toAddressHash);
+  const toAddressProof = normalizeTransferHash(raw.toAddressProof);
+  if (!fromAddressHash || !fromAddressSealed || !toAddressHash || !toAddressProof) return null;
+  const assetName = normalizeAssetName(raw.assetName);
+  if (!assetName || assetName === 'cash_usd') return null;
+  const amountRaw = Number(raw.amount);
+  if (!Number.isFinite(amountRaw) || amountRaw <= 0 || amountRaw > 1e15) return null;
+  const amount = roundAmount(amountRaw);
+  if (!(amount > 0)) return null;
+  const dateMsRaw = new Date(raw.date).getTime();
+  const dateMs = Number.isFinite(dateMsRaw) ? dateMsRaw : Date.now();
+  const date = new Date(dateMs).toISOString();
+  let deliverAfter = '';
+  if (raw.deliverAfter !== undefined && raw.deliverAfter !== null && raw.deliverAfter !== '') {
+    const deliverAfterMs = new Date(raw.deliverAfter).getTime();
+    if (!Number.isFinite(deliverAfterMs)) return null;
+    const clampedMs = Math.min(Math.max(deliverAfterMs, dateMs), dateMs + 10 * 60e3);
+    deliverAfter = new Date(clampedMs).toISOString();
+  }
+  const note = normalizeTransferNote(raw.note);
+  return {
+    version: 1,
+    id,
+    fromPeerId,
+    fromAddressHash,
+    fromAddressSealed,
+    toPeerId,
+    toAddressHash,
+    toAddressProof,
+    assetName,
+    amount,
+    note,
+    date,
+    ...(deliverAfter ? { deliverAfter } : {})
+  };
+}
+
+function addressCaseInsensitive(address) {
+  const s = String(address || '');
+  return /^0x[0-9a-fA-F]{40}$/.test(s) || /^(bc1|ltc1|addr1|addr_test1|cosmos1)[a-z0-9]{6,}$/i.test(s);
+}
+
+function getMergedPeers() {
+  const identity = getPeerIdentity();
+  const map = {};
+  const add = (peerId, record, fromRelay) => {
+    if (!peerId || peerId === identity.peerId) return;
+    const rec = normalizePeerRecord(record);
+    if (!rec || rec.peerId !== peerId) return;
+    const existing = map[peerId];
+    if (!existing) {
+      map[peerId] = {
+        peerId: rec.peerId,
+        name: rec.name,
+        addresses: rec.addresses,
+        addressHashes: rec.addressHashes,
+        updatedAt: rec.updatedAt,
+        channel: fromRelay ? 'relay' : 'github',
+        relayReachable: !!fromRelay
+      };
+      return;
+    }
+    const existingMs = new Date(existing.updatedAt).getTime() || 0;
+    const newMs = new Date(rec.updatedAt).getTime() || 0;
+    const preferNew = fromRelay ? newMs >= existingMs : newMs > existingMs;
+    if (preferNew) {
+      existing.name = rec.name;
+      existing.addresses = rec.addresses;
+      existing.addressHashes = rec.addressHashes;
+      existing.updatedAt = rec.updatedAt;
+    }
+    if (fromRelay) {
+      existing.channel = 'relay';
+      existing.relayReachable = true;
+    }
+  };
+  const ghPeers = networkCache && networkCache.githubPeers ? networkCache.githubPeers : {};
+  for (const [peerId, entry] of Object.entries(ghPeers)) {
+    if (!entry || entry.invalid || !entry.data) continue;
+    add(peerId, entry.data, false);
+  }
+  for (const [peerId, rec] of Object.entries(relayPeers || {})) add(peerId, rec, true);
+  return Object.values(map)
+    .map(p => ({
+      peerId: p.peerId,
+      name: p.name,
+      addresses: orderedNestedPeerMap(p.addresses),
+      addressHashes: orderedNestedPeerMap(p.addressHashes),
+      updatedAt: p.updatedAt,
+      channel: p.channel,
+      relayReachable: p.relayReachable
+    }))
+    .sort((a, b) => {
+      const c = a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
+      return c !== 0 ? c : a.peerId.localeCompare(b.peerId);
+    });
+}
+
+// Looks up a pasted address against all of our native portfolios and against
+// every merged peer record (raw receive addresses and hashes). For our own
+// address the matched native portfolio is returned so the simulation knows
+// which account owns it.
+function resolveRecipientAddress(rawAddress, preferredAsset) {
+  const typed = String(rawAddress || '').trim();
+  if (!typed) return null;
+  const typedHash = hashPeerAddress(typed);
+  if (!typedHash) return null;
+
+  const identity = getPeerIdentity();
+  const preferred = normalizeAssetName(preferredAsset);
+  const accounts = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
+  for (const acct of Object.keys(orderedPeerAccounts(accounts))) {
+    const data = accounts[acct];
+    const addresses = data && data.addresses && typeof data.addresses === 'object' ? data.addresses : {};
+    const matched = [];
+    for (const [assetName, address] of Object.entries(addresses)) {
+      if (hashPeerAddress(address) === typedHash) matched.push(assetName);
+    }
+    if (!matched.length) continue;
+    matched.sort();
+    if (preferred && matched.indexOf(preferred) === -1) continue;
+    return {
+      kind: 'own',
+      walletAccount: acct,
+      assetName: preferred || matched[0],
+      matchedAssets: matched
+    };
+  }
+
+  for (const peer of getMergedPeers()) {
+    const matchedAssets = [];
+    const seen = new Set();
+    const acctMap = Object.assign({}, peer.addresses || {}, peer.addressHashes || {});
+    for (const acct of Object.keys(orderedPeerAccounts(acctMap))) {
+      const rawMap = peer.addresses && peer.addresses[acct] ? peer.addresses[acct] : {};
+      const hashMap = peer.addressHashes && peer.addressHashes[acct] ? peer.addressHashes[acct] : {};
+      const assets = new Set(Object.keys(rawMap).concat(Object.keys(hashMap)));
+      for (const assetName of assets) {
+        if (seen.has(assetName)) continue;
+        const raw = rawMap[assetName];
+        const hash = hashMap[assetName];
+        const hit = (typeof raw === 'string' && hashPeerAddress(raw) === typedHash) ||
+          (typeof hash === 'string' && hash === typedHash);
+        if (hit) {
+          seen.add(assetName);
+          matchedAssets.push(assetName);
+        }
+      }
+    }
+    if (!matchedAssets.length) continue;
+    matchedAssets.sort();
+    if (preferred && matchedAssets.indexOf(preferred) === -1) continue;
+    return {
+      kind: 'peer',
+      peer,
+      assetName: preferred || matchedAssets[0],
+      matchedAssets
+    };
+  }
+  return null;
+}
+
+// Renderer-safe hint (no raw addresses, no hashes).
+function resolveAddressHint(rawAddress, preferredAsset) {
+  const match = resolveRecipientAddress(rawAddress, preferredAsset);
+  if (!match) return null;
+  if (match.kind === 'own') {
+    return { kind: 'own', assetName: match.assetName, matchedAssets: match.matchedAssets };
+  }
+  return {
+    kind: 'peer',
+    assetName: match.assetName,
+    matchedAssets: match.matchedAssets,
+    peerId: match.peer.peerId,
+    channel: match.peer.channel,
+    relayReachable: !!match.peer.relayReachable
+  };
+}
+
+function applyIncomingPeerTransfer(raw, channel) {
+  const transfer = normalizePeerTransfer(raw);
+  if (!transfer) return { status: 'invalid', terminal: true };
+  const identity = getPeerIdentity();
+  if (transfer.fromPeerId === identity.peerId || transfer.toPeerId !== identity.peerId) {
+    return { status: 'invalid', terminal: true };
+  }
+  // A transfer is addressed to whichever native portfolio owns the matched
+  // receive address. Records are grouped by portfolio, so the same asset can
+  // have a different address in exodus_0, exodus_1, and so on.
+  let walletAccount = '';
+  let ownAddress = '';
+  const ownAccounts = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
+  for (const acct of Object.keys(orderedPeerAccounts(ownAccounts))) {
+    const addresses = ownAccounts[acct] && ownAccounts[acct].addresses ? ownAccounts[acct].addresses : {};
+    const candidate = addresses[transfer.assetName];
+    if (!candidate) continue;
+    if (hashPeerAddress(candidate) !== transfer.toAddressHash) continue;
+    walletAccount = acct;
+    ownAddress = candidate;
+    break;
+  }
+  if (!walletAccount || !ownAddress) return { status: 'invalid', terminal: true };
+  const expectedProof = computeTransferToProof(ownAddress, transfer);
+  if (!expectedProof || expectedProof !== transfer.toAddressProof) {
+    return { status: 'invalid', terminal: true };
+  }
+  const fromAddress = openTransferFromAddress(transfer.fromAddressSealed, ownAddress, transfer);
+  if (!fromAddress || hashPeerAddress(fromAddress) !== transfer.fromAddressHash) {
+    return { status: 'invalid', terminal: true };
+  }
+  const deliverAfterMs = transfer.deliverAfter ? new Date(transfer.deliverAfter).getTime() : 0;
+  if (Number.isFinite(deliverAfterMs) && deliverAfterMs > Date.now()) {
+    // Keep the transfer waiting in the inbox until its 2-second delivery
+    // delay has elapsed; the poll/timer will retry and apply it then.
+    return { status: 'deferred', terminal: false, deliverAfterMs };
+  }
+  if (identity.processedTransfers.indexOf(transfer.id) !== -1) {
+    return { status: 'duplicate', terminal: true };
+  }
+  const state = readState();
+  if (state.transactions.some(t => t && t.peerTransferId === transfer.id)) {
+    markTransferProcessed(transfer.id);
+    return { status: 'duplicate', terminal: true };
+  }
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const note = transfer.note ? String(transfer.note).slice(0, 200) : '';
+  // Peer transfers follow the same standard incoming flow as any other
+  // incoming transfer: the balance is credited right away, but the
+  // transaction stays Receiving... (pending) for ~60s before confirming.
+  const ledger = ledgerFor(state, walletAccount);
+  const tx = {
+    id: 'tx_' + randHex(10),
+    walletAccount,
+    assetName: transfer.assetName,
+    direction: 'in',
+    kind: 'peer',
+    amount: transfer.amount,
+    appliedDelta: transfer.amount,
+    date: transfer.date,
+    txId: randomTxId(transfer.assetName),
+    // The sender's real address (decrypted locally with our own raw address)
+    // is the counterparty in history; our own receive address stays local.
+    from: fromAddress,
+    to: ownAddress,
+    note,
+    status: 'pending',
+    confirmAt: new Date(nowMs + PENDING_RECEIVE_MS).toISOString(),
+    peerId: transfer.fromPeerId,
+    peerChannel: channel === 'relay' ? 'relay' : 'github',
+    peerDelivery: 'delivered',
+    peerTransferId: transfer.id,
+    peerDeliveredAt: nowIso
+  };
+  state.transactions.push(tx);
+  if (!ledger.holdings || typeof ledger.holdings !== 'object') ledger.holdings = {};
+  ledger.holdings[transfer.assetName] = roundAmount((ledger.holdings[transfer.assetName] || 0) + transfer.amount);
+  writeState(state);
+  broadcast('sim:v2:state', { state });
+  schedulePendingTimer();
+  markTransferProcessed(transfer.id);
+  broadcast('sim:v2:peer', {
+    type: 'incoming',
+    ok: true,
+    transferId: transfer.id,
+    txId: tx.id,
+    walletAccount,
+    peerId: transfer.fromPeerId,
+    fromAddress,
+    assetName: transfer.assetName,
+    amount: transfer.amount,
+    channel: tx.peerChannel
+  });
+  return { status: 'applied', terminal: true, tx };
+}
+
+function updateOutgoingPeerDelivery(txId, transfer, ok, error) {
+  let state = null;
+  let tx = null;
+  try {
+    state = readState();
+    tx = state.transactions.find(t => t && t.id === txId);
+    if (!tx) return;
+    tx.peerDelivery = ok ? 'delivered' : 'failed';
+    tx.peerChannel = 'github';
+    if (ok) tx.peerDeliveredAt = new Date().toISOString();
+    else delete tx.peerDeliveredAt;
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+  } catch (err) {
+    console.error('[Exodus Test] could not update delivery status:', errMsg(err));
+  }
+  if (!tx) return;
+  broadcast('sim:v2:peer', {
+    type: ok ? 'delivery' : 'delivery-failed',
+    ok: !!ok,
+    txId,
+    peerTransferId: transfer.id,
+    peerId: transfer.toPeerId,
+    peerAddress: tx.to || '',
+    channel: 'github',
+    error: ok ? '' : String(error || 'GitHub delivery failed'),
+    tx,
+    ...(state ? { state } : {})
+  });
+}
+
+function queueGithubDelivery(txId, transfer) {
+  return enqueueGithubTask(async () => {
+    const cfg = getGithubConfig();
+    if (!cfg.enabled) {
+      updateOutgoingPeerDelivery(txId, transfer, false, 'GitHub sync is disabled');
+      return false;
+    }
+    let ok = false;
+    let error = '';
+    try {
+      const auth = await resolveGithubAuth();
+      if (!auth.token) {
+        error = 'GitHub write access not configured';
+      } else {
+        const pathInRepo = 'registry/transfers/' + transfer.toPeerId + '/' + transfer.id + '.json';
+        const message = 'Exodus Test peer transfer ' + transfer.id;
+        try {
+          await githubPutFile(pathInRepo, transfer, message, '');
+          ok = true;
+        } catch (errPut) {
+          if (errPut.statusCode === 409 || errPut.statusCode === 422) {
+            const freshSha = await lookupRemoteFileSha(pathInRepo);
+            if (freshSha) {
+              await githubPutFile(pathInRepo, transfer, message, freshSha);
+              ok = true;
+            } else throw errPut;
+          } else throw errPut;
+        }
+      }
+    } catch (err) {
+      error = friendlyGithubError(err);
+    }
+    updateOutgoingPeerDelivery(txId, transfer, ok, error);
+    return ok;
+  });
+}
+
+/* ---- Network snapshot + lifecycle --------------------------------------- */
+
+function buildNetworkSnapshot() {
+  const identity = getPeerIdentity();
+  const cfg = getGithubConfig();
+  const auth = currentAuthStatus();
+  const ownAccounts = {};
+  const ownSrc = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
+  for (const acct of Object.keys(orderedPeerAccounts(ownSrc))) {
+    const data = ownSrc[acct] || {};
+    const idxRaw = Number(data.index);
+    const index = Number.isFinite(idxRaw) && idxRaw >= 0 ? Math.floor(idxRaw) : (Number(acct.slice(7)) || 0);
+    ownAccounts[acct] = {
+      id: acct,
+      label: sanitizePeerName(data.label, '') || defaultPeerAccountLabel(acct, index),
+      index,
+      addresses: orderedPeerAddresses(data.addresses || {})
+    };
+  }
+  return {
+    rev: networkRev,
+    identity: {
+      peerId: identity.peerId,
+      name: identity.name,
+      addresses: orderedPeerAddresses(identity.addresses),
+      accounts: ownAccounts,
+      createdAt: identity.createdAt,
+      updatedAt: identity.updatedAt
+    },
+    peers: getMergedPeers(),
+    sync: {
+      enabled: cfg.enabled,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      authenticated: auth.authenticated,
+      authSource: auth.authSource,
+      refreshing: networkSync.refreshing,
+      publishing: networkSync.publishing,
+      lastRefreshAt: networkSync.lastRefreshAt,
+      lastRefreshOk: networkSync.lastRefreshOk,
+      lastRefreshError: networkSync.lastRefreshError,
+      lastPublishAt: networkSync.lastPublishAt,
+      lastPublishOk: networkSync.lastPublishOk,
+      lastPublishError: networkSync.lastPublishError,
+      selfShaPresent: !!(networkCache && networkCache.remoteSelfSha)
+    },
+    relay: {
+      dir: RELAY_DIR,
+      peerCount: Object.keys(relayPeers || {}).filter(id => id !== identity.peerId).length,
+      available: !!localRelay.available,
+      lastPollAt: localRelay.lastPollAt
+    }
+  };
+}
+
+function networkSnapshotSignature(net) {
+  const copy = JSON.parse(JSON.stringify(net));
+  delete copy.rev;
+  if (copy.relay) delete copy.relay.lastPollAt;
+  return JSON.stringify(copy);
+}
+
+function broadcastNetwork() {
+  const net = buildNetworkSnapshot();
+  const sig = networkSnapshotSignature(net);
+  if (sig === networkLastSig) return false;
+  networkLastSig = sig;
+  networkRev++;
+  net.rev = networkRev;
+  broadcast('sim:v2:network', { network: net });
+  return true;
+}
+
+function maybeAutoGithubRefresh() {
+  const cfg = getGithubConfig();
+  if (!cfg.enabled) return;
+  if (networkSync.refreshing || githubRefreshQueued) return;
+  const interval = currentAuthStatus().authenticated ? GH_REFRESH_AUTH_MS : GH_REFRESH_ANON_MS;
+  if (Date.now() - networkSync.lastRefreshAt < interval) return;
+  queueGithubRefresh(false).catch(() => { /* handled inside */ });
+}
+
+function scheduleGithubDeliveryRefresh(atMs) {
+  if (!Number.isFinite(atMs) || atMs <= 0) return;
+  const delay = Math.max(25, atMs - Date.now() + 25);
+  if (githubDeliverTimer) clearTimeout(githubDeliverTimer);
+  githubDeliverTimer = setTimeout(function () {
+    githubDeliverTimer = null;
+    if (!getGithubConfig().enabled) return;
+    queueGithubRefresh(false).catch(() => { /* handled inside */ });
+  }, delay);
+  try {
+    if (githubDeliverTimer && typeof githubDeliverTimer.unref === 'function') githubDeliverTimer.unref();
+  } catch (err) { /* ignore */ }
+}
+
+function triggerGithubFocusRefresh() {
+  const now = Date.now();
+  if (now - lastGithubFocusTrigger < 4000) return;
+  lastGithubFocusTrigger = now;
+  try { pollLocalRelay(); } catch (err) { /* ignore */ }
+  if (!getGithubConfig().enabled) return;
+  queueGithubRefresh(false).catch(() => { /* handled inside */ });
+}
+
+function initPeerNetwork() {
+  localRelay.dir = RELAY_DIR;
+  if (relayDeliverTimer) { clearTimeout(relayDeliverTimer); relayDeliverTimer = null; }
+  if (githubDeliverTimer) { clearTimeout(githubDeliverTimer); githubDeliverTimer = null; }
+  loadPeerIdentity();
+  loadNetworkCache();
+  ensureRelayDirs();
+  writeLocalRelaySelf();
+  scanRelayPeers();
+  localRelay.lastPollAt = Date.now();
+  try { processRelayInbox(); } catch (err) {
+    console.error('[Exodus Test] local relay inbox check failed:', errMsg(err));
+  }
+  broadcastNetwork();
+
+  if (relayTimer) clearInterval(relayTimer);
+  relayTimer = setInterval(() => {
+    try { pollLocalRelay(); } catch (err) {
+      console.error('[Exodus Test] local relay poll failed:', errMsg(err));
+    }
+  }, 1000);
+
+  if (githubTimer) clearInterval(githubTimer);
+  githubTimer = setInterval(() => { maybeAutoGithubRefresh(); }, 5000);
+
+  if (getGithubConfig().enabled) {
+    queueGithubRefresh(true).then(() => {
+      const identity = getPeerIdentity();
+      if (!identityHasAddresses(identity)) return null;
+      const hash = identitySemanticHash(identity);
+      if (identity.sync.publishedHash !== hash || !networkCache.remoteSelfSha) return queueGithubPublish(false);
+      return null;
+    }).catch(err => console.error('[Exodus Test] startup peer sync failed:', errMsg(err)));
+  }
+  console.log(`[Exodus Test] peer registry relay folder: ${RELAY_DIR}`);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1615,14 +3590,17 @@ let pendingTimer = null;
 
 function confirmPendingTx(tx, state, nowMs) {
   const assetName = tx.assetName;
+  const walletAccount = normalizeWalletAccountName(tx.walletAccount);
+  tx.walletAccount = walletAccount;
   if (tx.direction !== 'out') {
     // Incoming transfers are credited to the wallet immediately when added.
     // Top up legacy pending records that were created before immediate credit.
     const applied = txAppliedDelta(tx);
     const remaining = roundAmount(tx.amount - applied);
     if (remaining > 0) {
-      const current = state.holdings[assetName] || 0;
-      state.holdings[assetName] = Math.max(0, roundAmount(current + remaining));
+      const ledger = ledgerFor(state, walletAccount);
+      const current = ledger.holdings[assetName] || 0;
+      ledger.holdings[assetName] = Math.max(0, roundAmount(current + remaining));
       tx.appliedDelta = roundAmount(tx.amount);
     }
   }
@@ -1639,8 +3617,11 @@ function creditLegacyPendingIncoming(state) {
     const applied = txAppliedDelta(tx);
     const remaining = roundAmount(tx.amount - applied);
     if (remaining > 0) {
-      const current = state.holdings[tx.assetName] || 0;
-      state.holdings[tx.assetName] = Math.max(0, roundAmount(current + remaining));
+      const walletAccount = normalizeWalletAccountName(tx.walletAccount);
+      tx.walletAccount = walletAccount;
+      const ledger = ledgerFor(state, walletAccount);
+      const current = ledger.holdings[tx.assetName] || 0;
+      ledger.holdings[tx.assetName] = Math.max(0, roundAmount(current + remaining));
       tx.appliedDelta = roundAmount(tx.amount);
       changed = true;
     }
@@ -1694,6 +3675,135 @@ function schedulePendingTimer() {
   }, Math.min(delay, 2147483640));
 }
 
+/* ---- Same-wallet portfolio transfers (local, ~2s delivery delay) -------- */
+
+let ownTransferTimer = null;
+
+function deliverDueOwnTransfers() {
+  let state;
+  try { state = readState(); } catch (err) { return false; }
+  if (!Array.isArray(state.ownTransfers) || !state.ownTransfers.length) return false;
+  const nowMs = Date.now();
+  const due = [];
+  const rest = [];
+  for (const ot of state.ownTransfers) {
+    const dueAt = new Date(ot && ot.deliverAfter).getTime();
+    if (!Number.isFinite(dueAt) || dueAt <= nowMs) due.push(ot);
+    else rest.push(ot);
+  }
+  if (!due.length) return false;
+  state.ownTransfers = rest;
+  const delivered = [];
+  for (const ot of due) {
+    if (!ot || !ot.id) continue;
+    // Only an incoming leg marks the delivery as done; the outgoing leg shares
+    // the same ownTransferId for native counterpart detection.
+    if (state.transactions.some(t => t && t.ownTransferId === ot.id && t.direction === 'in')) continue;
+    const walletAccount = normalizeWalletAccountName(ot.toWalletAccount);
+    const fromWalletAccount = normalizeWalletAccountName(ot.fromWalletAccount);
+    const assetName = normalizeAssetName(ot.assetName);
+    const amount = roundAmount(ot.amount);
+    if (!assetName || !(amount > 0)) continue;
+    const ledger = ledgerFor(state, walletAccount);
+    const otDate = normalizeDate(ot.date);
+    const fromAddress = typeof ot.fromAddress === 'string' && ot.fromAddress ? ot.fromAddress.slice(0, 160) : '';
+    const toAddress = typeof ot.toAddress === 'string' && ot.toAddress ? ot.toAddress.slice(0, 160) : '';
+    // Both legs of a same-wallet portfolio transfer must share one txId so
+    // native Exodus can find the counterpart transaction in the other
+    // portfolio account (see module 363 / getTxOppositeWalletAccount).
+    let sharedTxId = typeof ot.txId === 'string' ? ot.txId.slice(0, 160) : '';
+    if (!sharedTxId) {
+      const outTx = state.transactions.find(t =>
+        t &&
+        t.direction === 'out' &&
+        t.walletAccount === fromWalletAccount &&
+        t.assetName === assetName &&
+        roundAmount(t.amount) === amount &&
+        normalizeDate(t.date) === otDate &&
+        (!fromAddress || t.from === fromAddress) &&
+        (!toAddress || t.to === toAddress)
+      );
+      if (outTx) {
+        sharedTxId = outTx.txId || randomTxId(assetName);
+        outTx.txId = sharedTxId;
+        outTx.ownTransferId = ot.id;
+      }
+    }
+    if (!sharedTxId) sharedTxId = randomTxId(assetName);
+    const tx = {
+      id: 'tx_' + randHex(10),
+      walletAccount,
+      assetName,
+      direction: 'in',
+      kind: 'own',
+      amount,
+      appliedDelta: amount,
+      date: otDate,
+      txId: sharedTxId,
+      from: fromAddress || randomAddress(assetName),
+      to: toAddress || randomAddress(assetName),
+      note: typeof ot.note === 'string' ? ot.note.slice(0, 200) : '',
+      status: 'pending',
+      confirmAt: new Date(nowMs + PENDING_RECEIVE_MS).toISOString(),
+      ownTransferId: ot.id
+    };
+    state.transactions.push(tx);
+    if (!ledger.holdings || typeof ledger.holdings !== 'object') ledger.holdings = {};
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + amount);
+    delivered.push({ ot, tx });
+  }
+  if (!rest.length) delete state.ownTransfers;
+  writeState(state);
+  broadcast('sim:v2:state', { state });
+  const identity = getPeerIdentity();
+  for (const { ot, tx } of delivered) {
+    broadcast('sim:v2:peer', {
+      type: 'incoming',
+      ok: true,
+      transferId: ot.id,
+      txId: tx.id,
+      walletAccount: tx.walletAccount,
+      peerId: identity.peerId,
+      fromAddress: tx.from,
+      assetName: tx.assetName,
+      amount: tx.amount,
+      channel: 'local'
+    });
+  }
+  if (delivered.length) schedulePendingTimer();
+  return delivered.length > 0;
+}
+
+function scheduleOwnTransferTimer() {
+  if (ownTransferTimer) {
+    clearTimeout(ownTransferTimer);
+    ownTransferTimer = null;
+  }
+  let state;
+  try { state = readState(); } catch (err) { return; }
+  if (!Array.isArray(state.ownTransfers) || !state.ownTransfers.length) return;
+  const nowMs = Date.now();
+  let earliest = Infinity;
+  for (const ot of state.ownTransfers) {
+    const dueMs = new Date(ot && ot.deliverAfter).getTime();
+    if (Number.isFinite(dueMs) && dueMs < earliest) earliest = dueMs;
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(30, earliest - nowMs + 40);
+  ownTransferTimer = setTimeout(() => {
+    ownTransferTimer = null;
+    try {
+      deliverDueOwnTransfers();
+    } catch (err) {
+      console.error('[Exodus Test] own portfolio transfer delivery failed:', errMsg(err));
+    }
+    scheduleOwnTransferTimer();
+  }, Math.min(delay, 2147483640));
+  try {
+    if (ownTransferTimer && typeof ownTransferTimer.unref === 'function') ownTransferTimer.unref();
+  } catch (err) { /* ignore */ }
+}
+
 /* ---- Delayed (scheduled) buys ------------------------------------------- */
 
 let scheduledBuyTimer = null;
@@ -1720,8 +3830,11 @@ function executeDueScheduledBuys() {
     if (!assetName || !(units > 0) || !(usd > 0)) continue;
     const dueMs = new Date(sb.dueAt).getTime();
     const iso = new Date(Number.isFinite(dueMs) ? dueMs : nowMs).toISOString();
+    const walletAccount = normalizeWalletAccountName(sb.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const tx = {
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction: 'in',
       kind: 'buy',
@@ -1744,8 +3857,8 @@ function executeDueScheduledBuys() {
       price: Number(sb.price) > 0 ? Number(sb.price) : undefined
     });
     state.transactions.push(tx);
-    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + units);
-    executed.push({ assetName, units, usd });
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + units);
+    executed.push({ assetName, units, usd, walletAccount });
   }
   state.scheduledBuys = keep;
   writeState(state);
@@ -1828,14 +3941,15 @@ function stripOnrampFields(tx) {
 // Staking rewards accrue continuously (simulated): staked * apy/100 * elapsed / year.
 const STAKE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 
-function accrueStaking(state, nowMs) {
+function accrueStaking(ledger, nowMs) {
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
-  if (!state.staking || typeof state.staking !== 'object' || Array.isArray(state.staking)) {
-    state.staking = {};
+  if (!ledger || typeof ledger !== 'object') return 0;
+  if (!ledger.staking || typeof ledger.staking !== 'object' || Array.isArray(ledger.staking)) {
+    ledger.staking = {};
     return 0;
   }
   let changed = 0;
-  for (const pos of Object.values(state.staking)) {
+  for (const pos of Object.values(ledger.staking)) {
     if (!pos || typeof pos !== 'object') continue;
     const apy = Number(pos.apy);
     const staked = Number(pos.staked);
@@ -2045,9 +4159,11 @@ function generatePeriodTimestamps(pStart, pEnd, n, rnd) {
 }
 
 const actions = {
-  addTx(payload) {
+  async addTx(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select an asset.' };
     const direction = input.direction === 'out' ? 'out' : 'in';
@@ -2061,35 +4177,193 @@ const actions = {
     // Incoming transfers credit the holding immediately (the money is in the
     // wallet right away), while the transaction stays pending/Receiving...
     // in history for ~60s before it confirms.
-    const current = state.holdings[assetName] || 0;
+    const current = ledger.holdings[assetName] || 0;
     const isIncoming = direction === 'in';
     const nowMs = Date.now();
     const heldDelta = isIncoming ? amount : -Math.min(amount, current);
     const rawFrom = stripSimulatedLabel(String(input.from || '').trim());
-    const from = (!rawFrom || isProviderFromLabel(rawFrom)) ? randomAddress(assetName) : rawFrom.slice(0, 160);
-    const to = String(input.to || '').trim() || randomAddress(assetName);
+    const rawTo = String(input.to || '').trim();
+
+    // Native Send recipient matching happens locally against the private
+    // registry records. A peer match means the sender had the recipient's raw
+    // receive address in the Send field; the sender's own address is taken
+    // from the active native portfolio.
+    const identity = getPeerIdentity();
+    const match = !isIncoming && rawTo ? resolveRecipientAddress(rawTo, assetName) : null;
+    const peerMatch = match && match.kind === 'peer' ? match : null;
+    const ownMatch = match && match.kind === 'own' ? match : null;
+    const senderAccount = identity.accounts && identity.accounts[walletAccount] ? identity.accounts[walletAccount] : null;
+    const ownAssetAddress = senderAccount && senderAccount.addresses && senderAccount.addresses[assetName]
+      ? String(senderAccount.addresses[assetName])
+      : ((walletAccount === 'exodus_0' && identity.addresses && identity.addresses[assetName]) ? String(identity.addresses[assetName]) : '');
+    let from = (!rawFrom || isProviderFromLabel(rawFrom)) ? randomAddress(assetName) : rawFrom.slice(0, 160);
+    if ((peerMatch || ownMatch) && ownAssetAddress) from = ownAssetAddress;
+    let to = rawTo || randomAddress(assetName);
+
+    let transfer = null;
+    let peerFields = null;
+    let deliveryMode = '';
+    let deliveryError = '';
+    if (peerMatch) {
+      to = rawTo;
+      const transferBase = {
+        version: 1,
+        id: 'tr_' + randHex(12),
+        fromPeerId: identity.peerId,
+        fromAddressHash: hashPeerAddress(from),
+        toPeerId: peerMatch.peer.peerId,
+        toAddressHash: hashPeerAddress(to),
+        assetName,
+        amount,
+        note: normalizeTransferNote(
+          /^simulated\s+send$/i.test(String(input.note || '').trim()) ? '' : input.note
+        ),
+        date: normalizeDate(input.date || nowMs),
+        deliverAfter: new Date(nowMs + PEER_DELIVERY_DELAY_MS).toISOString()
+      };
+      const sealedFrom = sealTransferFromAddress(from, to, transferBase);
+      if (sealedFrom) transferBase.fromAddressSealed = sealedFrom;
+      transferBase.toAddressProof = computeTransferToProof(to, transferBase);
+      transfer = normalizePeerTransfer(transferBase);
+    }
+    // Sending to a receive address owned by another portfolio of this same
+    // wallet (exodus_0 <-> exodus_1, ...) is delivered locally with the same
+    // ~2s delay and standard 60s Receiving... flow as a peer transfer. The
+    // history counterparty is the sender portfolio's raw receive address.
+    let ownDelivery = null;
+    if (ownMatch) {
+      to = rawTo;
+      ownDelivery = {
+        id: 'ot_' + randHex(12),
+        txId: randomTxId(assetName),
+        fromWalletAccount: walletAccount,
+        toWalletAccount: ownMatch.walletAccount,
+        fromAddress: from,
+        toAddress: rawTo,
+        assetName,
+        amount,
+        note: normalizeTransferNote(
+          /^simulated\s+send$/i.test(String(input.note || '').trim()) ? '' : input.note
+        ),
+        date: normalizeDate(input.date || nowMs),
+        deliverAfter: new Date(nowMs + PEER_DELIVERY_DELAY_MS).toISOString()
+      };
+    }
+
+    if (transfer) {
+      const peer = peerMatch.peer;
+      let relayError = '';
+      if (peer.relayReachable) {
+        try {
+          if (!ensureRelayDirs()) throw new Error(localRelay.lastError || 'Local relay folder is not available.');
+          const inboxDir = path.join(relayPaths().inboxDir, transfer.toPeerId);
+          writeJsonAtomic(path.join(inboxDir, transfer.id + '.json'), transfer);
+          deliveryMode = 'relay';
+        } catch (err) {
+          relayError = errMsg(err);
+        }
+      }
+      if (!deliveryMode) {
+        if (getGithubConfig().enabled) deliveryMode = 'github';
+        else {
+          deliveryMode = 'failed';
+          deliveryError = relayError || 'GitHub sync is disabled';
+        }
+      }
+      const delivered = deliveryMode === 'relay';
+      peerFields = {
+        peerId: peer.peerId,
+        peerChannel: delivered ? 'relay' : 'github',
+        peerDelivery: delivered ? 'delivered' : (deliveryMode === 'github' ? 'pending' : 'failed'),
+        peerTransferId: transfer.id,
+        ...(delivered ? { peerDeliveredAt: new Date(nowMs).toISOString() } : {})
+      };
+    }
+
     const tx = cleanTxFields({
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction,
       amount,
       appliedDelta: roundAmount(heldDelta),
       date: normalizeDate(input.date || nowMs),
       txId: '',
-      from: direction === 'out' ? from : from,
+      from,
       to,
       note: '',
       status: isIncoming ? 'pending' : 'simulated',
-      ...(isIncoming ? { confirmAt: new Date(nowMs + PENDING_RECEIVE_MS).toISOString() } : {})
+      ...(isIncoming ? { confirmAt: new Date(nowMs + PENDING_RECEIVE_MS).toISOString() } : {}),
+      ...(peerFields || {})
     }, input, assetName);
+    // Peer delivery metadata must not be overwritten by generic tx fields.
+    if (peerFields) Object.assign(tx, peerFields);
     // Incoming transactions must carry a fresh random id as well.
     if (!tx.txId) tx.txId = randomTxId(assetName);
+    // Same-wallet portfolio transfer: lock the outgoing leg's sender / target
+    // addresses and share the queued incoming leg's txId so native Exodus
+    // recognises both rows as an own-portfolio transfer (icon + name tooltip).
+    if (ownDelivery) {
+      tx.txId = ownDelivery.txId;
+      tx.ownTransferId = ownDelivery.id;
+      if (ownDelivery.fromAddress) tx.from = ownDelivery.fromAddress;
+      if (ownDelivery.toAddress) tx.to = ownDelivery.toAddress;
+    }
     state.transactions.push(tx);
-    state.holdings[assetName] = Math.max(0, roundAmount(current + heldDelta));
+    ledger.holdings[assetName] = Math.max(0, roundAmount(current + heldDelta));
+    if (ownDelivery) {
+      if (!Array.isArray(state.ownTransfers)) state.ownTransfers = [];
+      state.ownTransfers.push(ownDelivery);
+    }
     writeState(state);
     broadcast('sim:v2:state', { state });
     if (isIncoming) schedulePendingTimer();
-    return { ok: true, state, transaction: tx };
+    if (ownDelivery) scheduleOwnTransferTimer();
+
+    if (transfer && peerFields) {
+      if (deliveryMode === 'github') {
+        queueGithubDelivery(tx.id, transfer).catch(err => {
+          updateOutgoingPeerDelivery(tx.id, transfer, false, friendlyGithubError(err));
+        });
+      } else if (deliveryMode === 'failed') {
+        broadcast('sim:v2:peer', {
+          type: 'delivery-failed',
+          ok: false,
+          txId: tx.id,
+          peerTransferId: transfer.id,
+          peerId: peerFields.peerId,
+          peerAddress: tx.to || '',
+          channel: 'github',
+          error: deliveryError || 'Peer delivery failed',
+          tx,
+          state
+        });
+      } else if (deliveryMode === 'relay') {
+        broadcast('sim:v2:peer', {
+          type: 'delivery',
+          ok: true,
+          txId: tx.id,
+          peerTransferId: transfer.id,
+          peerId: peerFields.peerId,
+          peerAddress: tx.to || '',
+          channel: 'relay',
+          error: '',
+          tx,
+          state
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      state,
+      transaction: tx,
+      peer: peerMatch && peerFields ? {
+        peerId: peerFields.peerId,
+        channel: peerFields.peerChannel,
+        delivery: peerFields.peerDelivery
+      } : null
+    };
   },
 
   // Add Money (USD -> coin): instantly credit the bought coin and log a
@@ -2097,6 +4371,8 @@ const actions = {
   buyAsset(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select an asset.' };
     const usd = roundAmount(input.usd);
@@ -2109,6 +4385,7 @@ const actions = {
     const nowMs = Date.now();
     const tx = {
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction: 'in',
       kind: 'buy',
@@ -2125,7 +4402,7 @@ const actions = {
     tx.confirmedAt = confirmedAt;
     attachOnrampFields(tx, input);
     state.transactions.push(tx);
-    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + amount);
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + amount);
     writeState(state);
     broadcast('sim:v2:state', { state });
     return { ok: true, state, transaction: tx };
@@ -2137,6 +4414,8 @@ const actions = {
   sellAsset(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName || assetName === 'cash_usd') return { ok: false, error: 'Select an asset.' };
     const usd = Math.round((Number(input.usd) || 0) * 100) / 100;
@@ -2146,7 +4425,7 @@ const actions = {
     const amount = roundAmount(units);
     if (!Number.isFinite(units) || !(amount > 0)) return { ok: false, error: 'That coin amount is too small.' };
     if (units > 1e15) return { ok: false, error: 'That coin amount is too large.' };
-    const available = state.holdings[assetName] || 0;
+    const available = ledger.holdings[assetName] || 0;
     if (amount > available + 1e-9) return { ok: false, error: 'Insufficient balance for this sale.' };
     const debit = roundAmount(Math.min(amount, available));
     if (!(debit > 0)) return { ok: false, error: 'Insufficient balance for this sale.' };
@@ -2154,6 +4433,7 @@ const actions = {
     const iso = new Date(nowMs).toISOString();
     const tx = {
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction: 'out',
       kind: 'sell',
@@ -2168,8 +4448,8 @@ const actions = {
       confirmedAt: iso
     };
     attachOnrampFields(tx, input);
-    state.holdings[assetName] = Math.max(0, roundAmount(available - debit));
-    state.holdings.cash_usd = roundAmount((state.holdings.cash_usd || 0) + usd);
+    ledger.holdings[assetName] = Math.max(0, roundAmount(available - debit));
+    ledger.holdings.cash_usd = roundAmount((ledger.holdings.cash_usd || 0) + usd);
     state.transactions.push(tx);
     writeState(state);
     broadcast('sim:v2:state', { state });
@@ -2182,6 +4462,8 @@ const actions = {
   swapAssets(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const fromAsset = normalizeAssetName(input.fromAsset);
     const toAsset = normalizeAssetName(input.toAsset);
     if (!fromAsset || !toAsset) return { ok: false, error: 'Select both assets to swap.' };
@@ -2189,7 +4471,7 @@ const actions = {
     const fromAmount = roundAmount(input.fromAmount);
     if (!Number.isFinite(fromAmount) || fromAmount <= 0) return { ok: false, error: 'Enter an amount greater than zero.' };
     if (fromAmount > 1e15) return { ok: false, error: 'That swap amount is too large.' };
-    const available = state.holdings[fromAsset] || 0;
+    const available = ledger.holdings[fromAsset] || 0;
     if (fromAmount > available + 1e-9) return { ok: false, error: 'Insufficient balance for this swap.' };
     const toAmount = roundAmount(input.toAmount);
     if (!Number.isFinite(toAmount) || toAmount <= 0) return { ok: false, error: 'That swap amount is too small.' };
@@ -2201,6 +4483,7 @@ const actions = {
     const toLabel = String(input.toLabel || toAsset).slice(0, 40);
     const tx = {
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName: toAsset,
       direction: 'in',
       kind: 'swap',
@@ -2217,8 +4500,8 @@ const actions = {
       status: 'confirmed',
       confirmedAt: new Date(nowMs).toISOString()
     };
-    state.holdings[fromAsset] = Math.max(0, roundAmount(available - fromAmount));
-    state.holdings[toAsset] = roundAmount((state.holdings[toAsset] || 0) + toAmount);
+    ledger.holdings[fromAsset] = Math.max(0, roundAmount(available - fromAmount));
+    ledger.holdings[toAsset] = roundAmount((ledger.holdings[toAsset] || 0) + toAmount);
     state.transactions.push(tx);
     writeState(state);
     broadcast('sim:v2:state', { state });
@@ -2231,6 +4514,9 @@ const actions = {
   stake(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
+    const eventAcct = walletAccount !== 'exodus_0' ? { walletAccount } : {};
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select an asset to stake.' };
     const amount = roundAmount(input.amount);
@@ -2239,25 +4525,25 @@ const actions = {
     const apyRaw = Number(input.apy);
     if (!Number.isFinite(apyRaw) || apyRaw <= 0 || apyRaw > 1000) return { ok: false, error: 'Staking is not available for this asset.' };
     const apy = roundAmount(apyRaw);
-    const available = state.holdings[assetName] || 0;
+    const available = ledger.holdings[assetName] || 0;
     if (amount > available + 1e-9) return { ok: false, error: 'Insufficient balance to stake that amount.' };
     const nowMs = Date.now();
-    accrueStaking(state, nowMs);
-    state.holdings[assetName] = Math.max(0, roundAmount(available - amount));
-    const existing = state.staking[assetName];
+    accrueStaking(ledger, nowMs);
+    ledger.holdings[assetName] = Math.max(0, roundAmount(available - amount));
+    const existing = ledger.staking[assetName];
     const iso = new Date(nowMs).toISOString();
     if (existing && existing.staked > 0) {
       existing.staked = roundAmount(existing.staked + amount);
       existing.apy = apy;
       if (!existing.since) existing.since = iso;
       if (!existing.lastAccrual) existing.lastAccrual = iso;
-      if (state.holdings[assetName] === 0) delete state.holdings[assetName];
+      if (ledger.holdings[assetName] === 0) delete ledger.holdings[assetName];
     } else {
-      state.staking[assetName] = { staked: amount, rewards: 0, apy, since: iso, lastAccrual: iso };
-      if (state.holdings[assetName] === 0) delete state.holdings[assetName];
+      ledger.staking[assetName] = { staked: amount, rewards: 0, apy, since: iso, lastAccrual: iso };
+      if (ledger.holdings[assetName] === 0) delete ledger.holdings[assetName];
     }
-    if (!Array.isArray(state.stakingEvents)) state.stakingEvents = [];
-    state.stakingEvents.push({
+    if (!Array.isArray(ledger.stakingEvents)) ledger.stakingEvents = [];
+    ledger.stakingEvents.push({
       id: 'se_' + randHex(10),
       assetName,
       kind: 'stake',
@@ -2265,23 +4551,27 @@ const actions = {
       apy,
       date: iso,
       txId: randomTxId(assetName),
-      address: randomAddress(assetName)
+      address: randomAddress(assetName),
+      ...eventAcct
     });
-    if (state.stakingEvents.length > 5000) state.stakingEvents = state.stakingEvents.slice(-5000);
+    if (ledger.stakingEvents.length > 5000) ledger.stakingEvents = ledger.stakingEvents.slice(-5000);
     writeState(state);
     broadcast('sim:v2:state', { state });
-    return { ok: true, state, position: state.staking[assetName] };
+    return { ok: true, state, position: ledger.staking[assetName] };
   },
 
   unstake(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
+    const eventAcct = walletAccount !== 'exodus_0' ? { walletAccount } : {};
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select a staking position.' };
-    const pos = state.staking[assetName];
+    const pos = ledger.staking[assetName];
     if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
     const nowMs = Date.now();
-    accrueStaking(state, nowMs);
+    accrueStaking(ledger, nowMs);
     const staked = Number(pos.staked);
     const rewards = roundAmount(Number(pos.rewards) || 0);
     let amount = staked;
@@ -2298,14 +4588,14 @@ const actions = {
       // Full unstake: auto-claim any accrued rewards to the spendable balance.
       claimed = rewards;
       credited = roundAmount(amount + rewards);
-      delete state.staking[assetName];
+      delete ledger.staking[assetName];
     } else {
       pos.staked = remaining;
     }
-    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + credited);
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + credited);
     const eventApy = roundAmount(Number(pos.apy) || 0);
     const eventIso = new Date(nowMs).toISOString();
-    if (!Array.isArray(state.stakingEvents)) state.stakingEvents = [];
+    if (!Array.isArray(ledger.stakingEvents)) ledger.stakingEvents = [];
     const unstakeEvent = {
       id: 'se_' + randHex(10),
       assetName,
@@ -2314,12 +4604,13 @@ const actions = {
       apy: eventApy,
       date: eventIso,
       txId: randomTxId(assetName),
-      address: randomAddress(assetName)
+      address: randomAddress(assetName),
+      ...eventAcct
     };
     if (claimed > 0) unstakeEvent.rewardsClaimed = roundAmount(claimed);
-    state.stakingEvents.push(unstakeEvent);
+    ledger.stakingEvents.push(unstakeEvent);
     if (claimed > 0) {
-      state.stakingEvents.push({
+      ledger.stakingEvents.push({
         id: 'se_' + randHex(10),
         assetName,
         kind: 'reward',
@@ -2327,10 +4618,11 @@ const actions = {
         apy: eventApy,
         date: eventIso,
         txId: randomTxId(assetName),
-        address: randomAddress(assetName)
+        address: randomAddress(assetName),
+        ...eventAcct
       });
     }
-    if (state.stakingEvents.length > 5000) state.stakingEvents = state.stakingEvents.slice(-5000);
+    if (ledger.stakingEvents.length > 5000) ledger.stakingEvents = ledger.stakingEvents.slice(-5000);
     writeState(state);
     broadcast('sim:v2:state', { state });
     return { ok: true, state, assetName, unstaked: amount, rewardsClaimed: claimed, credited };
@@ -2339,20 +4631,23 @@ const actions = {
   claimRewards(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select a staking position.' };
-    const pos = state.staking[assetName];
+    const pos = ledger.staking[assetName];
     if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
     const nowMs = Date.now();
-    accrueStaking(state, nowMs);
+    accrueStaking(ledger, nowMs);
     const amount = roundAmount(Number(pos.rewards) || 0);
     if (!(amount > 0)) return { ok: false, error: 'No staking rewards to claim yet.' };
     const apy = roundAmount(Number(pos.apy) || 0);
     pos.rewards = 0;
     pos.lastAccrual = new Date(nowMs).toISOString();
-    state.holdings[assetName] = roundAmount((state.holdings[assetName] || 0) + amount);
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + amount);
     const tx = {
       id: 'tx_' + randHex(10),
+      walletAccount,
       assetName,
       direction: 'in',
       kind: 'reward',
@@ -2381,6 +4676,9 @@ const actions = {
     if (tx.kind === 'swap' || tx.kind === 'reward') {
       return { ok: false, error: 'Swap and staking reward transactions cannot be edited. Delete and recreate instead.' };
     }
+    const walletAccount = normalizeWalletAccountName(tx.walletAccount);
+    tx.walletAccount = walletAccount;
+    const ledger = ledgerFor(state, walletAccount);
 
     const oldAsset = tx.assetName;
     const oldDelta = txAppliedDelta(tx);
@@ -2393,12 +4691,12 @@ const actions = {
       // A pending incoming transfer has already been credited (or a legacy
       // pending record has not); reverse its applied delta, then apply the
       // edited transaction's delta immediately so balances stay in sync.
-      const holdings = { ...state.holdings };
+      const holdings = { ...ledger.holdings };
       holdings[oldAsset] = Math.max(0, roundAmount((holdings[oldAsset] || 0) - oldDelta));
       const available = holdings[newAsset] || 0;
       const newDelta = newDir === 'out' ? -Math.min(newAmount, available) : newAmount;
       holdings[newAsset] = Math.max(0, roundAmount(available + newDelta));
-      state.holdings = holdings;
+      ledger.holdings = holdings;
       tx.assetName = newAsset;
       tx.direction = newDir;
       tx.amount = newAmount;
@@ -2419,7 +4717,7 @@ const actions = {
       return { ok: true, state, transaction: tx };
     }
 
-    const holdings = { ...state.holdings };
+    const holdings = { ...ledger.holdings };
     holdings[oldAsset] = Math.max(0, roundAmount((holdings[oldAsset] || 0) - oldDelta));
     const available = holdings[newAsset] || 0;
     const newDelta = newDir === 'out' ? -Math.min(newAmount, available) : newAmount;
@@ -2449,7 +4747,7 @@ const actions = {
     if (payload && payload.txId === undefined) {
       // keep id; user can regenerate from the UI
     }
-    state.holdings = holdings;
+    ledger.holdings = holdings;
     writeState(state);
     broadcast('sim:v2:state', { state });
     return { ok: true, state, transaction: tx };
@@ -2460,14 +4758,15 @@ const actions = {
     const id = payload && payload.id;
     const tx = state.transactions.find(t => t.id === id);
     if (!tx) return { ok: false, error: 'Transaction not found.' };
+    const ledger = ledgerFor(state, normalizeWalletAccountName(tx.walletAccount));
     state.transactions = state.transactions.filter(t => t.id !== id);
-    state.holdings[tx.assetName] = Math.max(0, roundAmount((state.holdings[tx.assetName] || 0) - txAppliedDelta(tx)));
+    ledger.holdings[tx.assetName] = Math.max(0, roundAmount((ledger.holdings[tx.assetName] || 0) - txAppliedDelta(tx)));
     if (tx.kind === 'swap') {
       // Reverse the other leg too: return the swapped-from coins to the wallet.
       const fromAsset = normalizeAssetName(tx.swapFromAsset);
       const fromAmount = roundAmount(Number(tx.swapFromAmount));
       if (fromAsset && fromAsset !== tx.assetName && Number.isFinite(fromAmount) && fromAmount > 0) {
-        state.holdings[fromAsset] = roundAmount((state.holdings[fromAsset] || 0) + fromAmount);
+        ledger.holdings[fromAsset] = roundAmount((ledger.holdings[fromAsset] || 0) + fromAmount);
       }
     }
     if (tx.kind === 'sell') {
@@ -2475,7 +4774,7 @@ const actions = {
       // the net USD that was credited to Cash.
       const fiat = Math.round((Number(tx.fiatAmount) || 0) * 100) / 100;
       if (fiat > 0) {
-        state.holdings.cash_usd = Math.max(0, roundAmount((Number(state.holdings.cash_usd) || 0) - fiat));
+        ledger.holdings.cash_usd = Math.max(0, roundAmount((Number(ledger.holdings.cash_usd) || 0) - fiat));
       }
     }
     writeState(state);
@@ -2488,6 +4787,8 @@ const actions = {
     const input = payload && payload.balances && typeof payload.balances === 'object' ? payload.balances : {};
     const clearStaking = !!(payload && payload.clearStaking === true);
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(payload && payload.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     let count = 0;
     for (const [name, value] of Object.entries(input)) {
       const key = normalizeAssetName(name);
@@ -2495,13 +4796,13 @@ const actions = {
       const n = Number(value);
       if (!Number.isFinite(n) || n < 0) return { ok: false, error: `Invalid balance for ${key}.` };
       if (n > 1e15) return { ok: false, error: `Balance for ${key} is too large.` };
-      state.holdings[key] = roundAmount(n);
+      ledger.holdings[key] = roundAmount(n);
       count++;
     }
     if (!count && !clearStaking) return { ok: false, error: 'No balances to update.' };
     if (clearStaking) {
-      state.staking = {};
-      state.stakingEvents = [];
+      ledger.staking = {};
+      ledger.stakingEvents = [];
     }
     writeState(state);
     broadcast('sim:v2:state', { state });
@@ -2566,6 +4867,45 @@ const actions = {
     if (Array.isArray(raw.scheduledBuys) && raw.scheduledBuys.length > MAX_SCHEDULED_BUYS) {
       return { ok: false, error: 'Backup has too many scheduled buys.' };
     }
+    if (raw.accounts !== undefined && raw.accounts !== null) {
+      if (typeof raw.accounts !== 'object' || Array.isArray(raw.accounts)) {
+        return { ok: false, error: 'Invalid simulation backup file.' };
+      }
+      const accountKeys = Object.keys(raw.accounts);
+      if (accountKeys.length > 100) return { ok: false, error: 'Backup has too many portfolios.' };
+      for (const acct of accountKeys) {
+        if (!WALLET_ACCOUNT_RE.test(acct) || acct === 'exodus_0') {
+          return { ok: false, error: 'Invalid simulation backup file.' };
+        }
+        const data = raw.accounts[acct];
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return { ok: false, error: 'Invalid simulation backup file.' };
+        }
+        if (data.holdings !== undefined && data.holdings !== null) {
+          if (typeof data.holdings !== 'object' || Array.isArray(data.holdings)) {
+            return { ok: false, error: 'Invalid simulation backup file.' };
+          }
+          const entries = Object.entries(data.holdings);
+          if (entries.length > 2000) return { ok: false, error: 'Backup has too many holdings entries.' };
+          for (const [, value] of entries) {
+            const n = Number(value);
+            if (!Number.isFinite(n) || n < 0 || n > 1e15) return { ok: false, error: 'Backup contains an invalid holding amount.' };
+          }
+        }
+        if (data.staking !== undefined && data.staking !== null) {
+          if (typeof data.staking !== 'object' || Array.isArray(data.staking)) {
+            return { ok: false, error: 'Invalid simulation backup file.' };
+          }
+          if (Object.keys(data.staking).length > 2000) return { ok: false, error: 'Backup has too many staking positions.' };
+        }
+        if (data.stakingEvents !== undefined && data.stakingEvents !== null && !Array.isArray(data.stakingEvents)) {
+          return { ok: false, error: 'Invalid simulation backup file.' };
+        }
+        if (Array.isArray(data.stakingEvents) && data.stakingEvents.length > 5000) {
+          return { ok: false, error: 'Backup has too many staking events.' };
+        }
+      }
+    }
     for (const [, value] of holdingEntries) {
       const n = Number(value);
       if (!Number.isFinite(n) || n < 0 || n > 1e15) return { ok: false, error: 'Backup contains an invalid holding amount.' };
@@ -2578,6 +4918,7 @@ const actions = {
     writeState(normalized);
     broadcast('sim:v2:state', { state: normalized });
     schedulePendingTimer();
+    scheduleOwnTransferTimer();
     // Execute any imported scheduled buys that are already due, then arm the timer.
     try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
     scheduleScheduledBuysTimer();
@@ -2595,6 +4936,7 @@ const actions = {
     writeState(state);
     broadcast('sim:v2:state', { state });
     schedulePendingTimer();
+    scheduleOwnTransferTimer();
     scheduleScheduledBuysTimer();
     return { ok: true, state };
   },
@@ -2629,13 +4971,16 @@ const actions = {
       createdMs = new Date(input.createdAt !== undefined ? input.createdAt : (state.walletCreatedAt || state.createdAt)).getTime();
     }
     if (!Number.isFinite(createdMs)) createdMs = Date.now() - 365 * DAY_MS;
+    const ledgers = allStateLedgers(state);
     for (const t of state.transactions || []) {
       const tm = new Date(t.date).getTime();
       if (Number.isFinite(tm) && tm < createdMs) createdMs = tm;
     }
-    for (const ev of state.stakingEvents || []) {
-      const tm = new Date(ev.date).getTime();
-      if (Number.isFinite(tm) && tm < createdMs) createdMs = tm;
+    for (const { ledger } of ledgers) {
+      for (const ev of ledger.stakingEvents || []) {
+        const tm = new Date(ev.date).getTime();
+        if (Number.isFinite(tm) && tm < createdMs) createdMs = tm;
+      }
     }
     const supplied = input.assetTickers && typeof input.assetTickers === 'object' ? input.assetTickers : {};
     const rawTickers = Array.isArray(input.tickers) ? input.tickers.slice() : [];
@@ -2649,8 +4994,10 @@ const actions = {
       rawTickers.push(tick);
       seenNames[tick] = true;
     };
-    Object.keys(state.holdings || {}).forEach(name => { if (name !== 'cash_usd' && state.holdings[name] > 0) consider(name); });
-    Object.keys(state.staking || {}).forEach(name => { if (state.staking[name] && state.staking[name].staked > 0) consider(name); });
+    for (const { ledger } of ledgers) {
+      Object.keys(ledger.holdings || {}).forEach(name => { if (name !== 'cash_usd' && ledger.holdings[name] > 0) consider(name); });
+      Object.keys(ledger.staking || {}).forEach(name => { if (ledger.staking[name] && ledger.staking[name].staked > 0) consider(name); });
+    }
     (state.transactions || []).forEach(t => { if (t && t.assetName) consider(t.assetName); if (t && t.kind === 'swap' && t.swapFromAsset) consider(t.swapFromAsset); });
     return ensureHistoryDepth(createdMs, rawTickers);
   },
@@ -2658,6 +5005,8 @@ const actions = {
   async generateHistory(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
     const nowMs = Date.now();
     const countRaw = Math.round(Number(input.count));
     const count = Math.max(4, Math.min(HISTORY_MAX_EVENTS, Number.isFinite(countRaw) ? countRaw : 200));
@@ -2670,13 +5019,13 @@ const actions = {
     const replace = input.replace !== false;
 
     const targets = {};
-    for (const [rawName, rawVal] of Object.entries(state.holdings || {})) {
+    for (const [rawName, rawVal] of Object.entries(ledger.holdings || {})) {
       const name = normalizeAssetName(rawName);
       if (!name || name === 'cash_usd') continue;
       const v = roundAmount(rawVal);
       if (v > 0) targets[name] = roundAmount((targets[name] || 0) + v);
     }
-    for (const [rawName, pos] of Object.entries(state.staking || {})) {
+    for (const [rawName, pos] of Object.entries(ledger.staking || {})) {
       const name = normalizeAssetName(rawName);
       if (!name || name === 'cash_usd' || !pos) continue;
       const v = roundAmount((Number(pos.staked) || 0) + (Number(pos.rewards) || 0));
@@ -2704,6 +5053,7 @@ const actions = {
       const net = {};
       for (const t of state.transactions || []) {
         if (!t || !t.assetName) continue;
+        if (normalizeWalletAccountName(t.walletAccount) !== walletAccount) continue;
         if (t.kind === 'swap') {
           const fa = normalizeAssetName(t.swapFromAsset);
           const fAmt = roundAmount(t.swapFromAmount);
@@ -2714,7 +5064,7 @@ const actions = {
           net[t.assetName] = roundAmount((net[t.assetName] || 0) + delta);
         }
       }
-      for (const ev of state.stakingEvents || []) {
+      for (const ev of ledger.stakingEvents || []) {
         if (!ev || !ev.assetName) continue;
         const delta = ev.kind === 'stake' ? -ev.amount : ev.amount;
         net[ev.assetName] = roundAmount((net[ev.assetName] || 0) + delta);
@@ -2746,7 +5096,7 @@ const actions = {
     const periods = buildHistoryPeriods(startLimit, endLimit);
     const minTotal = historyMinTotal(periods);
     const totalCount = Math.min(HISTORY_MAX_EVENTS, Math.max(count, minTotal, active.length + 2));
-    const rnd = mulberry32(stableHash('history:' + createdMs + ':' + totalCount + ':' + active.join(',')));
+    const rnd = mulberry32(stableHash('history:' + (walletAccount !== 'exodus_0' ? walletAccount + ':' : '') + createdMs + ':' + totalCount + ':' + active.join(',')));
 
     // 1) Plan swaps (~10% of count, at most 14). Source coins get extra
     //    acquisitions to cover what they spend; destinations need less.
@@ -2896,6 +5246,7 @@ const actions = {
         if (!(fiat >= 0.01)) fiat = 0.01;
         events.push({
           id: 'tx_' + randHex(10),
+          walletAccount,
           assetName: ch.asset,
           direction: 'in',
           kind: 'buy',
@@ -2920,6 +5271,7 @@ const actions = {
       } else {
         events.push({
           id: 'tx_' + randHex(10),
+          walletAccount,
           assetName: ch.asset,
           direction: 'in',
           amount: ch.units,
@@ -2977,6 +5329,7 @@ const actions = {
         const toTick = tickerOf[sp.toAsset] || sp.toAsset;
         events.push({
           id: 'tx_' + randHex(10),
+          walletAccount,
           assetName: sp.toAsset,
           direction: 'in',
           kind: 'swap',
@@ -2997,13 +5350,16 @@ const actions = {
     }
 
     events.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    const isOwnTx = t => normalizeWalletAccountName(t && t.walletAccount) === walletAccount;
+    const otherTxs = (state.transactions || []).filter(t => !isOwnTx(t));
     if (replace) {
-      state.transactions = events;
-      state.stakingEvents = [];
+      state.transactions = otherTxs.concat(events);
+      ledger.stakingEvents = [];
     } else {
-      state.transactions = (state.transactions || []).concat(events);
-      if (state.transactions.length > 5000) state.transactions = state.transactions.slice(-5000);
+      state.transactions = otherTxs.concat(events);
     }
+    state.transactions.sort((a, b) => new Date(a && a.date).getTime() - new Date(b && b.date).getTime());
+    if (state.transactions.length > 5000) state.transactions = state.transactions.slice(-5000);
     state.walletCreatedAt = createdIso;
     writeState(state);
     broadcast('sim:v2:state', { state });
@@ -3036,7 +5392,14 @@ const actions = {
     if (!Number.isFinite(createdMs)) return { ok: false, error: 'Enter a valid wallet creation date first.' };
     if (createdMs > nowMs - DAY_MS) return { ok: false, error: 'Set the wallet creation date at least a day in the past first.' };
     const txs = (state.transactions || []).filter(t => t && t.status !== 'pending');
-    const evs = Array.isArray(state.stakingEvents) ? state.stakingEvents : [];
+    const evs = [];
+    if (Array.isArray(state.stakingEvents)) evs.push(...state.stakingEvents);
+    if (state.accounts && typeof state.accounts === 'object' && !Array.isArray(state.accounts)) {
+      for (const acct of Object.keys(state.accounts)) {
+        const data = state.accounts[acct];
+        if (data && Array.isArray(data.stakingEvents)) evs.push(...data.stakingEvents);
+      }
+    }
     let earliest = Infinity;
     let latest = -Infinity;
     const scan = (iso) => {
@@ -3103,6 +5466,8 @@ const actions = {
   scheduleBuy(payload) {
     const input = payload || {};
     const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    if (walletAccount !== 'exodus_0') ensureAccountState(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName || assetName === 'cash_usd') return { ok: false, error: 'Select an asset.' };
     const usd = Math.round((Number(input.usd) || 0) * 100) / 100;
@@ -3122,6 +5487,7 @@ const actions = {
     const price = Number(input.price);
     const sb = {
       id: 'sb_' + randHex(8),
+      walletAccount,
       assetName,
       usd,
       units,
@@ -3149,10 +5515,512 @@ const actions = {
     return { ok: true, state };
   },
 
+  /* ---- Peer registry (private hashed records) --------------------------- */
+
+  network() {
+    return { ok: true, network: buildNetworkSnapshot() };
+  },
+
+  async refreshNetwork() {
+    try { pollLocalRelay(); } catch (err) { /* ignore */ }
+    const cfg = getGithubConfig();
+    if (cfg.enabled) {
+      await queueGithubRefresh(true);
+      const identity = getPeerIdentity();
+      if (identityHasAddresses(identity)) {
+        const hash = identitySemanticHash(identity);
+        if (identity.sync.publishedHash !== hash || !networkCache.remoteSelfSha) {
+          await queueGithubPublish(false);
+        }
+      }
+    }
+    return { ok: true, network: buildNetworkSnapshot() };
+  },
+
+  resolveAddress(payload) {
+    const input = payload || {};
+    const raw = String(input.address !== undefined ? input.address : (input.to || '')).trim();
+    if (!raw || raw.length > 240) return { ok: true, match: null };
+    return { ok: true, match: resolveAddressHint(raw, input.assetName) };
+  },
+
+  updateIdentity(payload) {
+    const input = payload || {};
+    const identity = getPeerIdentity();
+    let changed = false;
+
+    if (input.name !== undefined) {
+      const cleaned = String(input.name == null ? '' : input.name)
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned) return { ok: false, error: 'Enter a display name.' };
+      if (cleaned.length > PEER_MAX_NAME) {
+        return { ok: false, error: 'Display name must be ' + PEER_MAX_NAME + ' characters or fewer.' };
+      }
+      if (cleaned !== identity.name) {
+        identity.name = cleaned;
+        changed = true;
+      }
+    }
+
+    if (input.accounts !== undefined) {
+      if (!input.accounts || typeof input.accounts !== 'object' || Array.isArray(input.accounts)) {
+        return { ok: false, error: 'Accounts map is invalid.' };
+      }
+      const rawKeys = Object.keys(input.accounts);
+      if (rawKeys.length > PEER_MAX_ACCOUNTS) {
+        return { ok: false, error: 'Too many portfolios in one update.' };
+      }
+      const incomingAccounts = {};
+      let incomingTotal = 0;
+      for (const rawId of rawKeys) {
+        const id = String(rawId || '');
+        if (!WALLET_ACCOUNT_RE.test(id)) continue;
+        const rawAcct = input.accounts[rawId];
+        if (!rawAcct || typeof rawAcct !== 'object' || Array.isArray(rawAcct)) {
+          return { ok: false, error: 'Portfolio address map is invalid.' };
+        }
+        const rawAddresses = rawAcct.addresses !== undefined ? rawAcct.addresses : rawAcct;
+        if (!rawAddresses || typeof rawAddresses !== 'object' || Array.isArray(rawAddresses)) {
+          return { ok: false, error: 'Address map is invalid.' };
+        }
+        if (Object.keys(rawAddresses).length > PEER_MAX_ADDRESSES) {
+          return { ok: false, error: 'Too many addresses in one update.' };
+        }
+        const acct = makePeerAccount(id, rawAcct);
+        incomingTotal += Object.keys(acct.addresses).length;
+        if (incomingTotal > PEER_MAX_TOTAL_ADDRESSES) {
+          return { ok: false, error: 'Too many addresses in one update.' };
+        }
+        incomingAccounts[id] = acct;
+      }
+      if (!incomingAccounts.exodus_0) {
+        incomingAccounts.exodus_0 = { id: 'exodus_0', label: 'Exodus', index: 0, addresses: {} };
+      }
+      const prevAccounts = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
+      const prevNormAccounts = {};
+      for (const id of Object.keys(orderedPeerAccounts(prevAccounts))) {
+        prevNormAccounts[id] = makePeerAccount(id, prevAccounts[id]);
+      }
+      if (!prevNormAccounts.exodus_0) {
+        prevNormAccounts.exodus_0 = { id: 'exodus_0', label: 'Exodus', index: 0, addresses: {} };
+      }
+      // Per-account merge keeps previously known asset addresses when a
+      // native provider returns a partial map, while portfolios removed from
+      // the wallet disappear from the registry.
+      const mergedAccounts = {};
+      let mergedTotal = 0;
+      for (const id of Object.keys(orderedPeerAccounts(incomingAccounts))) {
+        const next = incomingAccounts[id];
+        const prev = prevNormAccounts[id];
+        const mergedAddresses = {};
+        if (prev && prev.addresses) {
+          for (const [asset, address] of Object.entries(prev.addresses)) mergedAddresses[asset] = address;
+        }
+        for (const [asset, address] of Object.entries(next.addresses)) mergedAddresses[asset] = address;
+        const limited = {};
+        const room = Math.min(PEER_MAX_ADDRESSES, Math.max(0, PEER_MAX_TOTAL_ADDRESSES - mergedTotal));
+        for (const asset of Object.keys(mergedAddresses).sort()) {
+          if (Object.keys(limited).length >= room) break;
+          limited[asset] = mergedAddresses[asset];
+          mergedTotal++;
+        }
+        mergedAccounts[id] = {
+          id,
+          label: next.label,
+          index: next.index,
+          addresses: orderedPeerAddresses(limited)
+        };
+      }
+      const orderedNext = orderedPeerAccounts(mergedAccounts);
+      if (JSON.stringify(orderedNext) !== JSON.stringify(orderedPeerAccounts(prevNormAccounts))) {
+        changed = true;
+        identity.accounts = orderedNext;
+      }
+      const mirror = orderedPeerAddresses((orderedNext.exodus_0 && orderedNext.exodus_0.addresses) || {});
+      if (JSON.stringify(orderedPeerAddresses(identity.addresses)) !== JSON.stringify(mirror)) {
+        changed = true;
+      }
+      identity.addresses = mirror;
+    } else if (input.addresses !== undefined) {
+      if (!input.addresses || typeof input.addresses !== 'object' || Array.isArray(input.addresses)) {
+        return { ok: false, error: 'Address map is invalid.' };
+      }
+      if (Object.keys(input.addresses).length > PEER_MAX_ADDRESSES) {
+        return { ok: false, error: 'Too many addresses in one update.' };
+      }
+      const incoming = normalizePeerAddressMap(input.addresses);
+      const accounts = {};
+      const prevAccounts = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
+      for (const id of Object.keys(orderedPeerAccounts(prevAccounts))) {
+        accounts[id] = makePeerAccount(id, prevAccounts[id]);
+      }
+      if (!accounts.exodus_0) {
+        accounts.exodus_0 = { id: 'exodus_0', label: 'Exodus', index: 0, addresses: {} };
+      }
+      for (const [assetName, address] of Object.entries(incoming)) {
+        if (accounts.exodus_0.addresses[assetName] !== address) {
+          accounts.exodus_0.addresses[assetName] = address;
+          changed = true;
+        }
+      }
+      accounts.exodus_0.addresses = orderedPeerAddresses(accounts.exodus_0.addresses);
+      const orderedAccounts = orderedPeerAccounts(accounts);
+      if (countPeerAddresses(orderedAccounts) > PEER_MAX_TOTAL_ADDRESSES) {
+        return { ok: false, error: 'Too many addresses in one update.' };
+      }
+      identity.accounts = orderedAccounts;
+      identity.addresses = orderedPeerAddresses(orderedAccounts.exodus_0.addresses);
+    }
+
+    if (changed) {
+      identity.updatedAt = new Date().toISOString();
+      savePeerIdentity(identity);
+      // Same-PC relay stores only the same public hashed record as GitHub.
+      try { ensureRelayDirs(); writeLocalRelaySelf(); } catch (err) { /* ignore */ }
+      queueGithubPublish(false).catch(() => { /* handled in worker */ });
+      broadcastNetwork();
+    }
+    return { ok: true, changed, network: buildNetworkSnapshot() };
+  },
+
   market() {
     return { market: lastMarket, history: lastHistory, status: marketStatus };
   }
 };
+
+/* ------------------------------------------------------------------------- */
+/* Native profile (fusion) bridge                                             */
+/* ------------------------------------------------------------------------- */
+
+// Native Exodus stores a few wallet-wide flags (for example the "Portfolios"
+// toggle) in the network process' fusion profile. The isolated copy does not
+// start that process, so the UI's fusion RPCs are answered locally here and
+// the profile is kept inside exodus-sim/. This only runs the same contract the
+// network process exposes to the UI (profile get/merge/subscribe plus local
+// sync channels); nothing leaves the PC.
+
+const FUSION_RESPONSE_CHANNEL = 'electron-rpc-broadcast:response';
+const FUSION_CALL_CHANNEL = 'electron-rpc-broadcast:fusion:call';
+const FUSION_UI_FN_CHANNEL = 'electron-rpc-broadcast:_transform_function_support_ui:network:call';
+const FUSION_LOCAL_FN_CHANNEL = 'electron-rpc-broadcast:_transform_function_support_network:ui:call';
+const FUSION_UNDEF = { t: 'undef' };
+
+let fusionProfile = {};
+let fusionProfileLoaded = false;
+let fusionUiSender = null;
+const fusionSubscribers = [];
+const fusionOutFunctions = new Map();
+const fusionChannels = new Map();
+const fusionPendingCalls = new Map();
+
+function fusionIsPlainObject(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return false;
+  if (value instanceof Date) return false;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return false;
+  if (value instanceof Uint8Array) return false;
+  return true;
+}
+
+function fusionSerialize(value, allowFunctions) {
+  if (typeof value === 'function') {
+    if (!allowFunctions) return undefined;
+    const id = 'simfn_' + crypto.randomUUID();
+    fusionOutFunctions.set(id, value);
+    return { t: 'function', v: id };
+  }
+  if (value === undefined) return undefined;
+  if (value instanceof Date) return { t: 'date', v: value.toJSON() };
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    return { t: 'buffer', v: value.toString('base64') };
+  }
+  if (value instanceof Uint8Array) return { t: 'uint8array', v: Buffer.from(value).toString('base64') };
+  if (typeof value === 'bigint') return { t: 'bigint', v: value.toString() };
+  if (Array.isArray(value)) {
+    return { t: 'array', v: value.map(item => (item === undefined ? FUSION_UNDEF : fusionSerialize(item, allowFunctions))) };
+  }
+  if (fusionIsPlainObject(value)) {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = fusionSerialize(value[key], allowFunctions);
+    return { t: 'object', v: out };
+  }
+  return value;
+}
+
+function fusionDeserialize(value) {
+  if (!fusionIsPlainObject(value)) return value;
+  const keys = Object.keys(value);
+  if (keys.length === 2 && keys.includes('t') && keys.includes('v')) {
+    switch (value.t) {
+      case 'undef': return undefined;
+      case 'date': return new Date(value.v);
+      case 'buffer': return Buffer.from(value.v, 'base64');
+      case 'uint8array': {
+        const buf = Buffer.from(value.v, 'base64');
+        const out = new Uint8Array(buf.length);
+        out.set(buf);
+        return out;
+      }
+      case 'bigint': return BigInt(value.v);
+      case 'array':
+        if (!Array.isArray(value.v)) return [];
+        return value.v.map(item => (item && item.t === 'undef' ? undefined : fusionDeserialize(item)));
+      case 'object': {
+        const out = {};
+        const src = fusionIsPlainObject(value.v) ? value.v : {};
+        for (const key of Object.keys(src)) out[key] = fusionDeserialize(src[key]);
+        return out;
+      }
+      case 'function': {
+        const fnId = String(value.v);
+        return (...args) => fusionInvokeUiFunction(fnId, args);
+      }
+      default: break;
+    }
+  }
+  return value;
+}
+
+function fusionClone(value) {
+  return fusionDeserialize(fusionSerialize(value));
+}
+
+function fusionLoadProfile() {
+  if (fusionProfileLoaded) return fusionProfile;
+  fusionProfileLoaded = true;
+  const parsed = FUSION_PROFILE_FILE ? readJsonFile(FUSION_PROFILE_FILE) : null;
+  fusionProfile = fusionIsPlainObject(parsed) ? parsed : {};
+  return fusionProfile;
+}
+
+function fusionSaveProfile() {
+  if (!FUSION_PROFILE_FILE) return;
+  try {
+    writeJsonAtomic(FUSION_PROFILE_FILE, fusionProfile);
+  } catch (err) {
+    console.error('[Exodus Test] could not save native profile:', errMsg(err));
+  }
+}
+
+function fusionDeepMerge(target, source) {
+  if (!fusionIsPlainObject(source)) return target;
+  for (const key of Object.keys(source)) {
+    const next = source[key];
+    if (next === undefined) continue;
+    const prev = target[key];
+    if (fusionIsPlainObject(next) && fusionIsPlainObject(prev)) {
+      fusionDeepMerge(prev, next);
+    } else if (fusionIsPlainObject(next)) {
+      const fresh = {};
+      fusionDeepMerge(fresh, next);
+      target[key] = fresh;
+    } else {
+      target[key] = Array.isArray(next) ? fusionClone(next) : next;
+    }
+  }
+  return target;
+}
+
+function fusionSendWs(sender, channel, payload) {
+  if (!sender || sender.isDestroyed()) return;
+  try {
+    sender.send(channel, { channel, payload, origin: 'network' });
+  } catch (err) { /* window closed */ }
+}
+
+function fusionSendRpcResponse(sender, token, error, result, allowFunctions) {
+  let errObj = null;
+  let serialized;
+  if (error) {
+    errObj = {
+      name: (error && error.name) || 'Error',
+      message: (error && error.message) || String(error),
+      stack: String((error && error.stack) || '')
+    };
+  } else {
+    serialized = fusionSerialize(result, allowFunctions !== false);
+  }
+  fusionSendWs(sender, FUSION_RESPONSE_CHANNEL, [token, errObj, error ? null : serialized]);
+}
+
+function fusionInvokeUiFunction(fnId, args) {
+  return new Promise((resolve, reject) => {
+    const sender = fusionUiSender;
+    if (!sender || sender.isDestroyed()) {
+      reject(new Error('Native UI is not available'));
+      return;
+    }
+    const token = 'simcall_' + crypto.randomUUID();
+    const timer = setTimeout(() => {
+      if (!fusionPendingCalls.has(token)) return;
+      fusionPendingCalls.delete(token);
+      reject(new Error('Timed out waiting for native UI'));
+    }, 15000);
+    fusionPendingCalls.set(token, { resolve, reject, timer });
+    fusionSendWs(sender, FUSION_UI_FN_CHANNEL, {
+      func: fnId,
+      args: fusionSerialize(Array.isArray(args) ? args : [args], true),
+      token
+    });
+  });
+}
+
+function fusionHandleResponse(sender, payload) {
+  if (!Array.isArray(payload)) return;
+  const [token, error, result] = payload;
+  const pending = fusionPendingCalls.get(token);
+  if (!pending) return;
+  fusionPendingCalls.delete(token);
+  clearTimeout(pending.timer);
+  if (error) {
+    const err = new Error((error && error.message) || 'Native UI call failed');
+    if (error && error.name) err.name = error.name;
+    pending.reject(err);
+  } else {
+    pending.resolve(fusionDeserialize(result));
+  }
+}
+
+function fusionNotifySubscribers() {
+  if (!fusionSubscribers.length) return;
+  const snapshot = fusionClone(fusionLoadProfile());
+  for (const notify of fusionSubscribers.slice()) {
+    try {
+      Promise.resolve(notify(snapshot)).catch(err => {
+        console.error('[Exodus Test] native profile subscriber failed:', errMsg(err));
+      });
+    } catch (err) {
+      console.error('[Exodus Test] native profile subscriber failed:', errMsg(err));
+    }
+  }
+}
+
+function fusionOpenChannel(conf) {
+  const name = String((conf && (conf.channelName || conf.type)) || ('channel_' + fusionChannels.size));
+  let state = fusionChannels.get(name);
+  if (!state) {
+    state = { name, latest: 0, processed: 0, processOne: null, pending: Promise.resolve() };
+    fusionChannels.set(name, state);
+  }
+  if (conf && typeof conf.processOne === 'function') state.processOne = conf.processOne;
+  return {
+    push: entry => {
+      state.latest += 1;
+      const sequence = state.latest;
+      state.pending = state.pending.then(async () => {
+        try {
+          if (state.processOne) await state.processOne(entry, sequence);
+        } catch (err) {
+          console.error('[Exodus Test] native channel ' + name + ' failed:', errMsg(err));
+        } finally {
+          state.processed = sequence;
+        }
+      });
+      return undefined;
+    },
+    awaitProcessed: () => state.pending.then(() => undefined)
+  };
+}
+
+async function fusionInvokeMethod(func, args) {
+  switch (func) {
+    case 'getProfile':
+      return fusionClone(fusionLoadProfile());
+    case 'mergeProfile': {
+      const patch = args[0];
+      if (!fusionIsPlainObject(patch)) throw new Error('mergeProfile expects an object');
+      fusionDeepMerge(fusionLoadProfile(), patch);
+      fusionSaveProfile();
+      setImmediate(() => fusionNotifySubscribers());
+      return undefined;
+    }
+    case 'subscribe': {
+      if (typeof args[0] === 'function') fusionSubscribers.push(args[0]);
+      return undefined;
+    }
+    case 'channel':
+      return fusionOpenChannel(fusionIsPlainObject(args[0]) ? args[0] : {});
+    case 'recordLogin':
+    case 'logout':
+    case 'clearStorage':
+      return undefined;
+    default:
+      throw new Error('Unsupported native profile method: ' + func);
+  }
+}
+
+function fusionHandleCall(sender, payload) {
+  const { func, args, token } = payload || {};
+  let decoded = [];
+  try {
+    const raw = fusionDeserialize(args);
+    decoded = Array.isArray(raw) ? raw : (raw === undefined ? [] : [raw]);
+  } catch (err) {
+    fusionSendRpcResponse(sender, token, err, null);
+    return;
+  }
+  Promise.resolve()
+    .then(() => fusionInvokeMethod(String(func || ''), decoded))
+    .then(
+      result => fusionSendRpcResponse(sender, token, null, result, true),
+      err => fusionSendRpcResponse(sender, token, err, null, true)
+    );
+}
+
+function fusionHandleLocalFnCall(sender, payload) {
+  const { func, args, token } = payload || {};
+  const fn = fusionOutFunctions.get(String(func || ''));
+  if (typeof fn !== 'function') {
+    fusionSendRpcResponse(sender, token, new Error('Unknown native callback: ' + func), null, false);
+    return;
+  }
+  let decoded = [];
+  try {
+    const raw = fusionDeserialize(args);
+    decoded = Array.isArray(raw) ? raw : (raw === undefined ? [] : [raw]);
+  } catch (err) {
+    fusionSendRpcResponse(sender, token, err, null, false);
+    return;
+  }
+  Promise.resolve()
+    .then(() => fn(...decoded))
+    .then(
+      result => fusionSendRpcResponse(sender, token, null, result, false),
+      err => fusionSendRpcResponse(sender, token, err, null, false)
+    );
+}
+
+function fusionOnTargetSend(event, message) {
+  if (!message || typeof message !== 'object' || message.target !== 'network') return;
+  const sender = event && event.sender;
+  const channel = message.channel;
+  if (channel === 'network-ui-handshake') {
+    if (message.payload === 'reach') {
+      if (sender) fusionUiSender = sender;
+      fusionSendWs(sender, 'network-ui-handshake', 'grasp');
+    }
+    return;
+  }
+  if (channel === FUSION_CALL_CHANNEL) {
+    if (sender) fusionUiSender = sender;
+    fusionHandleCall(sender, message.payload);
+    return;
+  }
+  if (channel === FUSION_LOCAL_FN_CHANNEL) {
+    if (sender) fusionUiSender = sender;
+    fusionHandleLocalFnCall(sender, message.payload);
+    return;
+  }
+  if (channel === FUSION_RESPONSE_CHANNEL) {
+    fusionHandleResponse(sender, message.payload);
+    return;
+  }
+  if (typeof channel === 'string' && channel.startsWith('electron-rpc-broadcast:')) {
+    console.warn('[Exodus Test] unhandled native RPC channel:', channel);
+  }
+}
 
 /* ------------------------------------------------------------------------- */
 /* Network blocking & IPC                                                     */
@@ -3166,21 +6034,48 @@ function blockNetwork(ses) {
   });
 }
 
+function initUpdater() {
+  try {
+    const { createUpdater } = require('./sim-updater');
+    simUpdater = createUpdater({
+      getStateDir: () => STATE_DIR,
+      getDataDir: () => app.getPath('userData'),
+      broadcast
+    });
+    simUpdater.start();
+  } catch (err) {
+    console.error('[Exodus Test] updater init failed:', err && err.message ? err.message : err);
+    simUpdater = null;
+  }
+}
+
 function init() {
   STATE_DIR = path.join(app.getPath('userData'), 'exodus-sim');
   STATE_FILE = path.join(STATE_DIR, 'simulation.json');
   MARKET_CACHE_FILE = path.join(STATE_DIR, 'market-cache.json');
   HISTORY_CACHE_FILE = path.join(STATE_DIR, 'history-cache.json');
+  IDENTITY_FILE = path.join(STATE_DIR, 'identity.json');
+  NETWORK_CACHE_FILE = path.join(STATE_DIR, 'network-cache.json');
+  FUSION_PROFILE_FILE = path.join(STATE_DIR, 'fusion-profile.json');
+  const relayOverride = String(process.env.EXODUS_TEST_RELAY_DIR || '').trim();
+  RELAY_DIR = relayOverride
+    ? path.resolve(relayOverride)
+    : path.join(app.getPath('appData'), 'ExodusTest', 'relay');
 
   if (!assertIsolated()) return;
 
   fs.mkdirSync(STATE_DIR, { recursive: true });
+  ipcMain.on('ipc:target:send', fusionOnTargetSend);
+  initPeerNetwork();
+  initUpdater();
   const loadedState = readState();
   if (creditLegacyPendingIncoming(loadedState)) writeState(loadedState);
   // Confirm any pending incoming transfers and execute any scheduled buys
   // that matured while the app was closed, then keep timers armed for the rest.
   confirmDueTransactions();
   schedulePendingTimer();
+  try { deliverDueOwnTransfers(); } catch (err) { /* ignore */ }
+  scheduleOwnTransferTimer();
   try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
   scheduleScheduledBuysTimer();
 
@@ -3210,13 +6105,15 @@ function init() {
       addName(t.assetName);
       if (t.kind === 'swap') addName(t.swapFromAsset);
     }
-    for (const ev of bootState.stakingEvents || []) {
-      const tm = new Date(ev.date).getTime();
-      if (Number.isFinite(tm) && tm < earliest) earliest = tm;
-      addName(ev.assetName);
+    for (const { ledger } of allStateLedgers(bootState)) {
+      for (const ev of ledger.stakingEvents || []) {
+        const tm = new Date(ev.date).getTime();
+        if (Number.isFinite(tm) && tm < earliest) earliest = tm;
+        addName(ev.assetName);
+      }
+      for (const [name, v] of Object.entries(ledger.holdings || {})) { if (v > 0) addName(name); }
+      for (const [name, pos] of Object.entries(ledger.staking || {})) { if (pos && pos.staked > 0) addName(name); }
     }
-    for (const [name, v] of Object.entries(bootState.holdings || {})) { if (v > 0) addName(name); }
-    for (const [name, pos] of Object.entries(bootState.staking || {})) { if (pos && pos.staked > 0) addName(name); }
     if (tickSet.size) {
       ensureHistoryDepth(earliest, Array.from(tickSet)).catch(() => { /* best effort */ });
     }
@@ -3237,25 +6134,39 @@ function init() {
       state: readState(),
       market: lastMarket,
       history: lastHistory,
-      status: marketStatus
+      status: marketStatus,
+      network: buildNetworkSnapshot(),
+      update: simUpdater ? simUpdater.getPublicStatus() : null
     };
   });
 
-  ipcMain.handle('sim:v2:action', (event, name, payload) => {
+  ipcMain.handle('sim:v2:action', async (event, name, payload) => {
     const url = event && event.sender ? event.sender.getURL() : '';
     if (url && !url.startsWith('file:')) throw new Error('Simulation IPC is restricted to the local app.');
+    if (name === 'getUpdateStatus') {
+      return { ok: true, update: simUpdater ? simUpdater.getPublicStatus() : null };
+    }
+    if (name === 'checkForUpdates') {
+      if (!simUpdater) return { ok: false, error: 'Updater unavailable' };
+      const update = await simUpdater.checkForUpdates('renderer');
+      return { ok: true, update };
+    }
     const fn = actions[name];
-    if (typeof fn !== 'function') return { ok: false, error: `Unknown simulation action: ${name}` };
+    if (typeof fn !== 'function') return { ok: false, error: 'Unknown simulation action: ' + name };
     try {
-      return fn(payload);
+      return await fn(payload);
     } catch (err) {
-      console.error(`[Exodus Test] action ${name} failed:`, err);
+      console.error('[Exodus Test] action ' + name + ' failed:', err);
       return { ok: false, error: String(err && err.message ? err.message : err) };
     }
   });
 
   // Immediate refresh when the app regains focus.
-  app.on('browser-window-focus', () => { refreshMarket(false); });
+  app.on('browser-window-focus', () => {
+    refreshMarket(false);
+    triggerGithubFocusRefresh();
+    try { if (simUpdater) simUpdater.onFocus(); } catch (_) {}
+  });
 
   // First fetch + continuous live polling.
   refreshMarket(true);
@@ -3270,11 +6181,17 @@ function init() {
 }
 
 app.on('will-quit', () => {
+  try { if (simUpdater) simUpdater.stop(); } catch (_) {}
   if (marketTimer) clearInterval(marketTimer);
   if (historyTimer) clearInterval(historyTimer);
   if (pendingTimer) clearTimeout(pendingTimer);
+  if (ownTransferTimer) clearTimeout(ownTransferTimer);
   if (scheduledBuyTimer) clearTimeout(scheduledBuyTimer);
   if (historySaveTimer) clearTimeout(historySaveTimer);
+  if (relayTimer) clearInterval(relayTimer);
+  if (relayDeliverTimer) clearTimeout(relayDeliverTimer);
+  if (githubTimer) clearInterval(githubTimer);
+  if (githubDeliverTimer) clearTimeout(githubDeliverTimer);
 });
 
 if (app.isReady()) {

@@ -806,8 +806,9 @@
     state: null,
     market: null,
     history: null,
+    update: null,
     status: null,
-    lastSig: { prices: null, holdings: null, tx: null, history: null, enabled: null, catalog: null, orders: null, fiatOrders: null, depth: null },
+    lastSig: { prices: null, holdings: null, tx: null, history: null, enabled: null, catalog: null, orders: null, fiatOrders: null, depth: null, accountIds: null },
     catalog: { sig: null },
     balTouched: {},
     txNotify: { initialized: false, bootedAt: 0, pending: {}, confirmed: {}, scheduled: false },
@@ -851,6 +852,10 @@
       message: { text: '', error: false }
     },
     cash: { applying: false },
+    network: null,
+    identityExtract: { running: false, attempts: 0, done: false, lastAt: 0, timer: null, best: 0, stablePasses: 0, nativeSig: null },
+    peerCard: { assetSig: '', selectedAsset: '', selectedAccount: '', acctSig: '', nameDirty: false, busy: false, msgTimer: null, selSig: '' },
+    peerNotice: { lastKey: '', lastAt: 0 },
     nativeSendPending: false,
     fees: {
       installed: false,
@@ -1203,13 +1208,161 @@
     return priceForTicker(a.displayTicker || a.ticker || '');
   }
 
-  function holdingOf(name) {
-    return SIM.state && SIM.state.holdings ? num(SIM.state.holdings[name], 0) : 0;
+  /* ---- Native portfolio (wallet account) helpers ------------------------- */
+
+  // Native Exodus portfolios are called wallet accounts (exodus_0, exodus_1,
+  // ...). exodus_0 keeps the original top-level simulation fields; extra
+  // portfolios keep their own ledger in state.accounts[exodus_N].
+  var WALLET_ACCOUNT_RE = /^exodus_(0|[1-9][0-9]{0,5})$/;
+
+  function normalizeWalletAccountName(value) {
+    var s = String(value == null ? '' : value).trim();
+    return WALLET_ACCOUNT_RE.test(s) ? s : 'exodus_0';
   }
 
-  function ethHeld() {
+  function walletAccountIdOf(value) {
+    if (value == null) return 'exodus_0';
+    if (typeof value === 'string') return normalizeWalletAccountName(value);
+    if (typeof value === 'object') {
+      try {
+        var str = String(value);
+        if (WALLET_ACCOUNT_RE.test(str)) return str;
+      } catch (e) { /* ignore */ }
+      if (typeof value.id === 'string') return normalizeWalletAccountName(value.id);
+      if (typeof value.name === 'string') return normalizeWalletAccountName(value.name);
+      if (typeof value.walletAccount === 'string') return normalizeWalletAccountName(value.walletAccount);
+      if (value.walletAccount && typeof value.walletAccount === 'object') return walletAccountIdOf(value.walletAccount);
+    }
+    return normalizeWalletAccountName(value);
+  }
+
+  function sortWalletAccountIds(ids) {
+    return (ids || []).slice().sort(function (a, b) {
+      var ia = Number(String(a).slice(7)) || 0;
+      var ib = Number(String(b).slice(7)) || 0;
+      return ia - ib || String(a).localeCompare(String(b));
+    });
+  }
+
+  function currentStoreState() {
+    try {
+      return window.store && typeof window.store.getState === 'function' ? window.store.getState() : null;
+    } catch (e) { return null; }
+  }
+
+  function activeWalletAccountId(s) {
+    try {
+      if (!s) s = currentStoreState();
+      var wsel = window.selectors && window.selectors.walletAccounts;
+      if (wsel && typeof wsel.active === 'function') {
+        var got = wsel.active(s);
+        if (got != null) return walletAccountIdOf(got);
+      }
+      if (s && s.walletAccounts && s.walletAccounts.configuredActiveWalletAccount) {
+        return normalizeWalletAccountName(s.walletAccounts.configuredActiveWalletAccount);
+      }
+    } catch (e) { /* ignore */ }
+    return 'exodus_0';
+  }
+
+  function nativeWalletAccountIds(s) {
+    var ids = [];
+    var seen = {};
+    var add = function (v) {
+      if (v == null) return;
+      var candidate = '';
+      if (typeof v === 'string') candidate = v.trim();
+      else {
+        try { candidate = String(v); } catch (e) { candidate = ''; }
+        if (!WALLET_ACCOUNT_RE.test(candidate) && v && typeof v.id === 'string') candidate = v.id;
+      }
+      if (!WALLET_ACCOUNT_RE.test(candidate) || seen[candidate]) return;
+      seen[candidate] = true;
+      ids.push(candidate);
+    };
+    try {
+      if (!s) s = currentStoreState();
+      var wsel = window.selectors && window.selectors.walletAccounts;
+      if (wsel && typeof wsel.all === 'function') {
+        var all = wsel.all(s);
+        if (all && typeof all.forEach === 'function') all.forEach(add);
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (!s) s = currentStoreState();
+      var data = s && s.walletAccounts && s.walletAccounts.data;
+      if (data && typeof data === 'object') Object.keys(data).forEach(add);
+    } catch (e2) { /* ignore */ }
+    if (!ids.length) ids.push('exodus_0');
+    return sortWalletAccountIds(ids);
+  }
+
+  function allWalletAccountIds(s) {
+    var seen = {};
+    var ids = [];
+    var add = function (v) {
+      if (v == null) return;
+      var id = walletAccountIdOf(v);
+      if (!WALLET_ACCOUNT_RE.test(id) || seen[id]) return;
+      seen[id] = true;
+      ids.push(id);
+    };
+    nativeWalletAccountIds(s).forEach(add);
+    try {
+      if (!s) s = currentStoreState();
+      if (s && s.accounts && typeof s.accounts === 'object') Object.keys(s.accounts).forEach(add);
+    } catch (e) { /* ignore */ }
+    if (SIM.state && typeof SIM.state === 'object') {
+      if (SIM.state.accounts && typeof SIM.state.accounts === 'object') Object.keys(SIM.state.accounts).forEach(add);
+      (SIM.state.transactions || []).forEach(function (t) { if (t) add(t.walletAccount); });
+      (SIM.state.scheduledBuys || []).forEach(function (b) { if (b) add(b.walletAccount); });
+      if (SIM.state.accounts && typeof SIM.state.accounts === 'object') {
+        Object.keys(SIM.state.accounts).forEach(function (k) {
+          var a = SIM.state.accounts[k];
+          if (a && Array.isArray(a.stakingEvents)) a.stakingEvents.forEach(function (ev) { add((ev && ev.walletAccount) || k); });
+        });
+      }
+    }
+    if (!ids.length) ids.push('exodus_0');
+    return sortWalletAccountIds(ids);
+  }
+
+  function accountLedger(state, acct) {
+    var id = normalizeWalletAccountName(acct);
+    var st = state || SIM.state;
+    if (!st) return { holdings: {}, staking: {}, stakingEvents: [] };
+    if (id === 'exodus_0') {
+      return {
+        holdings: st.holdings && typeof st.holdings === 'object' ? st.holdings : {},
+        staking: st.staking && typeof st.staking === 'object' ? st.staking : {},
+        stakingEvents: Array.isArray(st.stakingEvents) ? st.stakingEvents : []
+      };
+    }
+    var extra = st.accounts && typeof st.accounts === 'object' && !Array.isArray(st.accounts) ? st.accounts[id] : null;
+    return {
+      holdings: extra && extra.holdings && typeof extra.holdings === 'object' ? extra.holdings : {},
+      staking: extra && extra.staking && typeof extra.staking === 'object' ? extra.staking : {},
+      stakingEvents: extra && Array.isArray(extra.stakingEvents) ? extra.stakingEvents : []
+    };
+  }
+
+  function simLedgerFor(acct) {
+    if (!SIM.state) return { holdings: {}, staking: {}, stakingEvents: [] };
+    return accountLedger(SIM.state, acct);
+  }
+
+  function resolveAccountArg(acct) {
+    return acct === undefined || acct === null ? activeWalletAccountId() : walletAccountIdOf(acct);
+  }
+
+  function holdingOf(name, acct) {
+    var l = simLedgerFor(resolveAccountArg(acct));
+    return num(l.holdings[name], 0);
+  }
+
+  function ethHeld(acct) {
     var total = 0;
-    for (var i = 0; i < ETH_KEYS.length; i++) total += holdingOf(ETH_KEYS[i]);
+    for (var i = 0; i < ETH_KEYS.length; i++) total += holdingOf(ETH_KEYS[i], acct);
     return total;
   }
 
@@ -1220,11 +1373,12 @@
     return Number.isFinite(v) && v > 0 ? v : 0;
   }
 
-  function stakingPositions() {
+  function stakingPositions(acct) {
     var out = [];
-    if (!SIM.state || !SIM.state.staking || typeof SIM.state.staking !== 'object') return out;
-    Object.keys(SIM.state.staking).forEach(function (name) {
-      var pos = SIM.state.staking[name];
+    var staking = simLedgerFor(resolveAccountArg(acct)).staking;
+    if (!staking || typeof staking !== 'object') return out;
+    Object.keys(staking).forEach(function (name) {
+      var pos = staking[name];
       if (!pos || !(num(pos.staked, 0) > 0)) return;
       out.push({ assetName: name, staked: num(pos.staked, 0), rewards: num(pos.rewards, 0), apy: num(pos.apy, 0), since: pos.since, lastAccrual: pos.lastAccrual });
     });
@@ -1244,43 +1398,53 @@
     return base + staked * (apy / 100) * ((now - last) / STAKE_YEAR_MS);
   }
 
-  function stakedUnitsOf(name) {
-    if (!SIM.state || !SIM.state.staking || !SIM.state.staking[name]) return 0;
-    return num(SIM.state.staking[name].staked, 0);
+  function stakedUnitsOf(name, acct) {
+    var pos = simLedgerFor(resolveAccountArg(acct)).staking[name];
+    return pos ? num(pos.staked, 0) : 0;
   }
 
-  function accruedRewardsOf(name) {
-    if (!SIM.state || !SIM.state.staking || !SIM.state.staking[name]) return 0;
-    return liveRewardsFor(SIM.state.staking[name], Date.now());
+  function accruedRewardsOf(name, acct) {
+    var pos = simLedgerFor(resolveAccountArg(acct)).staking[name];
+    return pos ? liveRewardsFor(pos, Date.now()) : 0;
   }
 
   // Everything the portfolio counts for an asset: spendable + staked + rewards.
-  function totalUnitsOf(name) {
-    return holdingOf(name) + stakedUnitsOf(name) + accruedRewardsOf(name);
+  function totalUnitsOf(name, acct) {
+    var id = resolveAccountArg(acct);
+    return holdingOf(name, id) + stakedUnitsOf(name, id) + accruedRewardsOf(name, id);
   }
 
-  function stakingPositionCount() {
-    return stakingPositions().length;
+  function stakingPositionCount(acct) {
+    return stakingPositions(acct).length;
   }
 
-  function portfolioAssetNames() {
+  function portfolioAssetNames(acct) {
     var out = [];
     var seen = {};
-    var h = SIM.state && SIM.state.holdings ? SIM.state.holdings : {};
-    var s = SIM.state && SIM.state.staking ? SIM.state.staking : {};
+    var l = simLedgerFor(resolveAccountArg(acct));
+    var h = l.holdings || {};
+    var s = l.staking || {};
     Object.keys(h).forEach(function (n) { if (num(h[n], 0) > 0 && !seen[n]) { seen[n] = true; out.push(n); } });
     Object.keys(s).forEach(function (n) { if (s[n] && num(s[n].staked, 0) > 0 && !seen[n]) { seen[n] = true; out.push(n); } });
     return out;
   }
 
-  function portfolioTotalUsd() {
-    if (!SIM.state || !SIM.state.holdings) return 0;
+  function portfolioTotalUsd(acct) {
+    var id = resolveAccountArg(acct);
     var total = 0;
-    portfolioAssetNames().forEach(function (name) {
-      var qty = totalUnitsOf(name);
+    portfolioAssetNames(id).forEach(function (name) {
+      var qty = totalUnitsOf(name, id);
       if (qty <= 0) return;
       var p = priceForAsset(name);
       if (p !== null) total += qty * p;
+    });
+    return total;
+  }
+
+  function portfolioTotalUsdAll() {
+    var total = 0;
+    nativeWalletAccountIds(currentStoreState()).forEach(function (id) {
+      total += portfolioTotalUsd(id);
     });
     return total;
   }
@@ -1361,12 +1525,13 @@
     'unstaking', 'unstaked', 'rewards', 'frozen'
   ];
 
-  function mirrorBalanceNames() {
+  function mirrorBalanceNames(acct) {
+    var id = resolveAccountArg(acct);
     var names = {};
-    Object.keys(SIM.balTouched || {}).forEach(function (n) { names[n] = true; });
-    if (SIM.state && SIM.state.holdings) {
-      Object.keys(SIM.state.holdings).forEach(function (n) { names[n] = true; });
-    }
+    var touched = SIM.balTouched && SIM.balTouched[id];
+    if (touched && typeof touched === 'object') Object.keys(touched).forEach(function (n) { names[n] = true; });
+    var holdings = simLedgerFor(id).holdings;
+    if (holdings) Object.keys(holdings).forEach(function (n) { names[n] = true; });
     return names;
   }
 
@@ -1376,8 +1541,9 @@
   // (Receiving...) for ~60s, so subtract those pending amounts from the
   // optimistic balance here; native then adds them back once, keeping the
   // displayed wallet balance equal to the credited holding instead of doubling.
-  function pendingNativeEvmBonusByAsset(assets) {
+  function pendingNativeEvmBonusByAsset(assets, acct) {
     var out = {};
+    var target = resolveAccountArg(acct);
     var txs = SIM.state && Array.isArray(SIM.state.transactions) ? SIM.state.transactions : [];
     if (!txs.length) return out;
     var fam = null;
@@ -1388,6 +1554,7 @@
     for (var i = 0; i < txs.length; i++) {
       var t = txs[i];
       if (!t || t.status !== 'pending' || t.direction === 'out') continue;
+      if (normalizeWalletAccountName(t.walletAccount) !== target) continue;
       var amount = num(t.amount, 0);
       if (!(amount > 0)) continue;
       var a = assets[t.assetName];
@@ -1411,61 +1578,76 @@
   }
 
   function dispatchBalances(s) {
-    if (!SIM.state || !SIM.state.holdings) return false;
-    var s0 = s.balances && s.balances.exodus_0;
-    if (!s0 || !s0.data) return false;
+    if (!SIM.state) return false;
+    var ids = nativeWalletAccountIds(s);
     var assets;
     try { assets = window.selectors.assets.all(s) || {}; } catch (e) { return false; }
-    var balData = Object.assign({}, s0.data);
-    var opt0 = s.optimisticBalances && s.optimisticBalances.exodus_0;
-    var optData = Object.assign({}, opt0 && opt0.data ? opt0.data : {});
+    var balances = {};
+    var optimistic = {};
     var changed = false;
-    var names = mirrorBalanceNames();
-    var pendingBonus = pendingNativeEvmBonusByAsset(assets);
+    var needInitial = false;
 
-    Object.keys(names).forEach(function (name) {
-      var qty = num(SIM.state.holdings[name], 0);
-      var a = assets[name];
-      if (!a || !a.currency) return;
-      var unit = a.currency;
-      var amt;
-      try {
-        amt = unit.parse(amountToString(qty) + ' ' + unit.defaultUnit.unitName);
-      } catch (e) {
-        try { amt = unit.defaultUnit(qty); } catch (e2) { return; }
-      }
-      var zero = unit.ZERO;
-      var b = Object.assign({}, balData[name] || {});
-      for (var i = 0; i < BALANCE_FIELDS.length; i++) {
-        var f = BALANCE_FIELDS[i];
-        if (f in b) b[f] = zero;
-      }
-      ['total', 'balance', 'spendable', 'spendableBalance'].forEach(function (f) { b[f] = amt; });
-      balData[name] = b;
-      var optAmt = amt;
-      var bonus = num(pendingBonus[name], 0);
-      if (bonus > 0) {
-        var optQty = Math.max(0, qty - bonus);
+    ids.forEach(function (id) {
+      var prevEntry = s.balances && s.balances[id];
+      var prevOptEntry = s.optimisticBalances && s.optimisticBalances[id];
+      if (!prevEntry || !prevEntry.data || !prevEntry.loaded || !prevOptEntry || !prevOptEntry.data) needInitial = true;
+      var prev = prevEntry && prevEntry.data ? prevEntry.data : {};
+      var prevOpt = prevOptEntry && prevOptEntry.data ? prevOptEntry.data : {};
+      var balData = {};
+      Object.keys(prev).forEach(function (k) { balData[k] = prev[k]; });
+      var optData = {};
+      Object.keys(prevOpt).forEach(function (k) { optData[k] = prevOpt[k]; });
+
+      var ledger = accountLedger(SIM.state, id);
+      var names = mirrorBalanceNames(id);
+      var pendingBonus = pendingNativeEvmBonusByAsset(assets, id);
+      Object.keys(names).forEach(function (name) {
+        var qty = num(ledger.holdings[name], 0);
+        var a = assets[name];
+        if (!a || !a.currency) return;
+        var unit = a.currency;
+        var amt;
         try {
-          optAmt = unit.parse(amountToString(optQty) + ' ' + unit.defaultUnit.unitName);
-        } catch (e3) {
-          try { optAmt = unit.defaultUnit(optQty); } catch (e4) { optAmt = amt; }
+          amt = unit.parse(amountToString(qty) + ' ' + unit.defaultUnit.unitName);
+        } catch (e) {
+          try { amt = unit.defaultUnit(qty); } catch (e2) { return; }
         }
-      }
-      optData[name] = { balance: optAmt };
-      SIM.balTouched[name] = true;
-      changed = true;
+        var zero = unit.ZERO;
+        var b = Object.assign({}, balData[name] || {});
+        for (var i = 0; i < BALANCE_FIELDS.length; i++) {
+          var f = BALANCE_FIELDS[i];
+          if (f in b) b[f] = zero;
+        }
+        ['total', 'balance', 'spendable', 'spendableBalance'].forEach(function (f) { b[f] = amt; });
+        balData[name] = b;
+        var optAmt = amt;
+        var bonus = num(pendingBonus[name], 0);
+        if (bonus > 0) {
+          var optQty = Math.max(0, qty - bonus);
+          try {
+            optAmt = unit.parse(amountToString(optQty) + ' ' + unit.defaultUnit.unitName);
+          } catch (e3) {
+            try { optAmt = unit.defaultUnit(optQty); } catch (e4) { optAmt = amt; }
+          }
+        }
+        optData[name] = { balance: optAmt };
+        if (!SIM.balTouched[id]) SIM.balTouched[id] = {};
+        SIM.balTouched[id][name] = true;
+        changed = true;
+      });
+      balances[id] = balData;
+      optimistic[id] = optData;
     });
-    if (!changed) return false;
+    if (!changed && !needInitial) return false;
 
-    window.store.dispatch({ type: 'EVENT_BALANCES_BALANCES', payload: { balances: { exodus_0: balData } } });
+    window.store.dispatch({ type: 'EVENT_BALANCES_BALANCES', payload: { balances: balances } });
     window.store.dispatch({ type: 'EVENT_BALANCES_HASBALANCE', payload: true });
-    window.store.dispatch({ type: 'EVENT_OPTIMISTICBALANCES_OPTIMISTICBALANCES', payload: { balances: { exodus_0: optData } } });
+    window.store.dispatch({ type: 'EVENT_OPTIMISTICBALANCES_OPTIMISTICBALANCES', payload: { balances: optimistic } });
     return true;
   }
 
   function dispatchFiat(s) {
-    if (!SIM.state || !SIM.state.holdings || !SIM.market || !SIM.market.prices) return false;
+    if (!SIM.state || !SIM.market || !SIM.market.prices) return false;
     var b0 = s.balances && s.balances.exodus_0 && s.balances.exodus_0.data;
     var C = b0 && b0.bitcoin && b0.bitcoin.total && b0.bitcoin.total.constructor;
     if (!C || typeof C.create !== 'function') return false;
@@ -1475,33 +1657,45 @@
     var usd;
     try { usd = function (v) { return C.create(Math.max(0, v), usdUT.defaultUnit); }; } catch (e) { return false; }
 
+    var ids = nativeWalletAccountIds(s);
     var assets = getAssets();
     var fb = {
       totals: {},
-      byWalletAccount: { exodus_0: {} },
-      byAssetSource: { exodus_0: {} },
-      byBaseAssetSource: { exodus_0: {} },
+      byWalletAccount: {},
+      byAssetSource: {},
+      byBaseAssetSource: {},
       byAsset: {}
     };
-    var total = 0;
-    portfolioAssetNames().forEach(function (name) {
-      var qty = totalUnitsOf(name);
-      if (qty <= 0) return;
-      var p = priceForAsset(name);
-      if (p === null) return;
-      var val = qty * p;
-      total += val;
-      try {
-        fb.byAsset[name] = { balance: usd(val) };
-        fb.byAssetSource.exodus_0[name] = { balance: usd(val) };
-        var base = (assets[name] && assets[name].baseAssetName) || name;
-        var prev = fb.byBaseAssetSource.exodus_0[base]
-          ? fb.byBaseAssetSource.exodus_0[base].balance.toDefaultNumber() : 0;
-        fb.byBaseAssetSource.exodus_0[base] = { balance: usd(prev + val) };
-      } catch (e) { /* skip malformed asset */ }
+    var grandTotal = 0;
+    var assetTotals = {};
+    ids.forEach(function (id) {
+      fb.byWalletAccount[id] = {};
+      fb.byAssetSource[id] = {};
+      fb.byBaseAssetSource[id] = {};
+      var total = 0;
+      portfolioAssetNames(id).forEach(function (name) {
+        var qty = totalUnitsOf(name, id);
+        if (qty <= 0) return;
+        var p = priceForAsset(name);
+        if (p === null) return;
+        var val = qty * p;
+        total += val;
+        assetTotals[name] = (assetTotals[name] || 0) + val;
+        try {
+          fb.byAssetSource[id][name] = { balance: usd(val) };
+          var base = (assets[name] && assets[name].baseAssetName) || name;
+          var prev = fb.byBaseAssetSource[id][base]
+            ? fb.byBaseAssetSource[id][base].balance.toDefaultNumber() : 0;
+          fb.byBaseAssetSource[id][base] = { balance: usd(prev + val) };
+        } catch (e) { /* skip malformed asset */ }
+      });
+      grandTotal += total;
+      fb.byWalletAccount[id] = { balance: usd(total) };
     });
-    fb.totals = { balance: usd(total) };
-    fb.byWalletAccount.exodus_0 = { balance: usd(total) };
+    Object.keys(assetTotals).forEach(function (name) {
+      try { fb.byAsset[name] = { balance: usd(assetTotals[name]) }; } catch (e) { /* skip */ }
+    });
+    fb.totals = { balance: usd(grandTotal) };
 
     window.store.dispatch({ type: 'EVENT_FIATBALANCES_FIATBALANCES', payload: { balances: fb } });
     window.store.dispatch({ type: 'EVENT_FIATBALANCES_OPTIMISTICFIATBALANCES', payload: { balances: fb } });
@@ -1700,12 +1894,14 @@
     if (!SIM.state || !Array.isArray(SIM.state.transactions)) return false;
     var tx0 = s.txLog && s.txLog.exodus_0;
     if (!tx0 || !tx0.data) return false;
-    var existing = tx0.data;
-    var proto = existing.bitcoin || existing[Object.keys(existing)[0]];
+    var existing0 = tx0.data;
+    var proto = existing0.bitcoin || existing0[Object.keys(existing0)[0]];
     if (!proto || typeof proto.constructor.fromArray !== 'function') return false;
     var TxSet = proto.constructor;
     var assets = getAssets();
-    var byAsset = {};
+    var ids = allWalletAccountIds(s);
+    var baseNames = Object.keys(existing0);
+    var value = {};
 
     function unitNameOf(a) {
       try { return a.currency.defaultUnit.unitName || String(a.ticker || ''); } catch (e) { return String(a.ticker || ''); }
@@ -1717,89 +1913,99 @@
       var d = new Date(value);
       return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
     }
-    function pushTx(assetName, a, txId, iso, amount, isOut, data) {
-      var curJson = currencyJsonOf(a);
-      if (!curJson) return null;
-      var json = {
-        version: 1,
-        txId: String(txId || ''),
-        date: iso,
-        confirmations: 12,
-        coinName: assetName,
-        coinAmount: (isOut ? '-' : '') + amountToString(amount) + ' ' + unitNameOf(a),
-        currencies: {}
+
+    ids.forEach(function (id) {
+      var byAsset = {};
+      var pushTx = function (assetName, a, txId, iso, amount, isOut, data) {
+        var curJson = currencyJsonOf(a);
+        if (!curJson) return null;
+        var json = {
+          version: 1,
+          txId: String(txId || ''),
+          date: iso,
+          confirmations: 12,
+          coinName: assetName,
+          coinAmount: (isOut ? '-' : '') + amountToString(amount) + ' ' + unitNameOf(a),
+          currencies: {}
+        };
+        json.currencies[assetName] = curJson;
+        if (data) json.data = data;
+        if (!byAsset[assetName]) byAsset[assetName] = [];
+        byAsset[assetName].push(json);
+        return json;
       };
-      json.currencies[assetName] = curJson;
-      if (data) json.data = data;
-      if (!byAsset[assetName]) byAsset[assetName] = [];
-      byAsset[assetName].push(json);
-      return json;
-    }
 
-    SIM.state.transactions.forEach(function (t) {
-      if (!t) return;
-      var date = new Date(t.date);
-      var iso = Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
+      SIM.state.transactions.forEach(function (t) {
+        if (!t) return;
+        if (normalizeWalletAccountName(t.walletAccount) !== id) return;
+        var date = new Date(t.date);
+        var iso = Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 
-      if (t.kind === 'swap') {
-        var fromName = simAssetKey(t.swapFromAsset);
-        var toName = simAssetKey(t.assetName);
-        var fa = assets[fromName], ta = assets[toName];
-        var fromAmt = Number(t.swapFromAmount);
-        var toAmt = Number(t.amount);
-        if (!fa || !ta || fromName === toName || !(fromAmt > 0) || !(toAmt > 0)) return;
-        var outJson = pushTx(fromName, fa, simSwapOutTxId(t), iso, fromAmt, true);
-        if (outJson) outJson.to = String(t.to || '');
-        var inJson = pushTx(toName, ta, String(t.txId || ''), iso, toAmt, false);
-        if (inJson) inJson.from = [String(t.from || '')];
-        return;
-      }
+        if (t.kind === 'swap') {
+          var fromName = simAssetKey(t.swapFromAsset);
+          var toName = simAssetKey(t.assetName);
+          var fa = assets[fromName], ta = assets[toName];
+          var fromAmt = Number(t.swapFromAmount);
+          var toAmt = Number(t.amount);
+          if (!fa || !ta || fromName === toName || !(fromAmt > 0) || !(toAmt > 0)) return;
+          var outJson = pushTx(fromName, fa, simSwapOutTxId(t), iso, fromAmt, true);
+          if (outJson) outJson.to = String(t.to || '');
+          var inJson = pushTx(toName, ta, String(t.txId || ''), iso, toAmt, false);
+          if (inJson) inJson.from = [String(t.from || '')];
+          return;
+        }
 
-      var a = assets[t.assetName];
-      if (!a || !a.currency) return;
-      var isOut = t.direction === 'out';
-      var isPending = t.status === 'pending';
-      var data = t.kind === 'reward' ? stakingDataFor(a, 'reward', Number(t.amount)) : null;
-      var json = pushTx(t.assetName, a, t.txId, iso, Number(t.amount), isOut, data);
-      if (!json) return;
-      json.confirmations = isPending ? 0 : 12;
-      if (isOut) json.to = String(t.to || '');
-      else json.from = [String(t.from || '')];
+        var a = assets[t.assetName];
+        if (!a || !a.currency) return;
+        var isOut = t.direction === 'out';
+        var isPending = t.status === 'pending';
+        var data = t.kind === 'reward' ? stakingDataFor(a, 'reward', Number(t.amount)) : null;
+        var json = pushTx(t.assetName, a, t.txId, iso, Number(t.amount), isOut, data);
+        if (!json) return;
+        json.confirmations = isPending ? 0 : 12;
+        if (isOut) json.to = String(t.to || '');
+        else json.from = [String(t.from || '')];
+      });
+
+      // Stake / unstake / staking reward activity logged by sim-main, rendered
+      // as native-looking staking transactions in Exodus History.
+      var stakingEvents = accountLedger(SIM.state, id).stakingEvents || [];
+      stakingEvents.forEach(function (ev) {
+        if (!ev) return;
+        var name = simAssetKey(ev.assetName);
+        var a = assets[name];
+        if (!a || !a.currency) return;
+        var amt = Number(ev.amount);
+        if (!(amt > 0)) return;
+        var kind = ev.kind === 'stake' ? 'stake' : (ev.kind === 'unstake' ? 'unstake' : (ev.kind === 'reward' ? 'reward' : ''));
+        if (!kind) return;
+        var txId = String(ev.txId || ('simstake-' + String(ev.id || '')));
+        var iso = isoOf(ev.date);
+        var isOut = kind === 'stake';
+        var json = pushTx(name, a, txId, iso, amt, isOut, stakingDataFor(a, kind, amt));
+        if (!json) return;
+        var addr = String(ev.address || 'Staking');
+        if (isOut) json.to = addr;
+        else json.from = [addr];
+      });
+
+      var existingAcct = s.txLog && s.txLog[id] && s.txLog[id].data ? s.txLog[id].data : {};
+      var names = {};
+      Object.keys(existingAcct).forEach(function (n) { names[n] = true; });
+      baseNames.forEach(function (n) { names[n] = true; });
+      Object.keys(byAsset).forEach(function (n) { names[n] = true; });
+      var data = {};
+      Object.keys(names).forEach(function (name) {
+        try {
+          data[name] = TxSet.fromArray(byAsset[name] || []);
+        } catch (e) {
+          if (existingAcct[name]) data[name] = existingAcct[name];
+        }
+      });
+      value[id] = data;
     });
 
-    // Stake / unstake / staking reward activity logged by sim-main, rendered
-    // as native-looking staking transactions in Exodus History.
-    var stakingEvents = Array.isArray(SIM.state.stakingEvents) ? SIM.state.stakingEvents : [];
-    stakingEvents.forEach(function (ev) {
-      if (!ev) return;
-      var name = simAssetKey(ev.assetName);
-      var a = assets[name];
-      if (!a || !a.currency) return;
-      var amt = Number(ev.amount);
-      if (!(amt > 0)) return;
-      var kind = ev.kind === 'stake' ? 'stake' : (ev.kind === 'unstake' ? 'unstake' : (ev.kind === 'reward' ? 'reward' : ''));
-      if (!kind) return;
-      var txId = String(ev.txId || ('simstake-' + String(ev.id || '')));
-      var iso = isoOf(ev.date);
-      var isOut = kind === 'stake';
-      var json = pushTx(name, a, txId, iso, amt, isOut, stakingDataFor(a, kind, amt));
-      if (!json) return;
-      var addr = String(ev.address || 'Staking');
-      if (isOut) json.to = addr;
-      else json.from = [addr];
-    });
-
-    var data = {};
-    Object.keys(existing).forEach(function (name) {
-      data[name] = TxSet.fromArray(byAsset[name] || []);
-    });
-    Object.keys(byAsset).forEach(function (name) {
-      if (!(name in data)) {
-        try { data[name] = TxSet.fromArray(byAsset[name]); } catch (e) { /* ignore */ }
-      }
-    });
-
-    window.store.dispatch({ type: 'EVENT_TXLOG_TXLOGS', payload: { value: { exodus_0: data } } });
+    window.store.dispatch({ type: 'EVENT_TXLOG_TXLOGS', payload: { value: value } });
     return true;
   }
 
@@ -1810,13 +2016,9 @@
     var orders = [];
     if (!SIM.state || !Array.isArray(SIM.state.transactions)) return orders;
     var assets = getAssets();
-    var acct = 'exodus_0';
-    try {
-      var wsel = window.selectors && window.selectors.walletAccounts;
-      if (wsel && typeof wsel.active === 'function') acct = wsel.active(s) || acct;
-    } catch (e) { /* default */ }
     SIM.state.transactions.forEach(function (t) {
       if (!t || t.kind !== 'swap') return;
+      var acct = normalizeWalletAccountName(t.walletAccount);
       var fromName = simAssetKey(t.swapFromAsset);
       var toName = simAssetKey(t.assetName);
       var fa = assets[fromName], ta = assets[toName];
@@ -1917,19 +2119,28 @@
       if (!tick) tick = String(n).split('_')[0].toUpperCase();
       if (tick) tickers[n] = tick;
     }
-    Object.keys(st.holdings || {}).forEach(function (n) { if (num(st.holdings[n], 0) > 0) addName(n); });
-    Object.keys(st.staking || {}).forEach(function (n) { if (st.staking[n] && num(st.staking[n].staked, 0) > 0) addName(n); });
+    var accountIds = allWalletAccountIds(currentStoreState());
+    accountIds.forEach(function (id) {
+      var ledger = accountLedger(st, id);
+      Object.keys(ledger.holdings || {}).forEach(function (n) { if (num(ledger.holdings[n], 0) > 0) addName(n); });
+      Object.keys(ledger.staking || {}).forEach(function (n) { if (ledger.staking[n] && num(ledger.staking[n].staked, 0) > 0) addName(n); });
+      (ledger.stakingEvents || []).forEach(function (ev) { if (ev && ev.assetName) addName(ev.assetName); });
+    });
     (st.transactions || []).forEach(function (t) {
       if (!t) return;
       if (t.assetName) addName(t.assetName);
       if (t.kind === 'swap' && t.swapFromAsset) addName(t.swapFromAsset);
     });
-    (st.stakingEvents || []).forEach(function (ev) { if (ev && ev.assetName) addName(ev.assetName); });
     if (!names.length) return;
     var earliest = new Date(st.walletCreatedAt || st.createdAt || Date.now()).getTime();
     if (!Number.isFinite(earliest)) earliest = Date.now();
     (st.transactions || []).forEach(function (t) { var ms = new Date(t.date).getTime(); if (Number.isFinite(ms) && ms < earliest) earliest = ms; });
-    (st.stakingEvents || []).forEach(function (ev) { var ms = new Date(ev.date).getTime(); if (Number.isFinite(ms) && ms < earliest) earliest = ms; });
+    accountIds.forEach(function (id) {
+      (accountLedger(st, id).stakingEvents || []).forEach(function (ev) {
+        var ms = new Date(ev && ev.date).getTime();
+        if (Number.isFinite(ms) && ms < earliest) earliest = ms;
+      });
+    });
     var tickList = names.map(function (n) { return tickers[n] || n; }).sort();
     var sig = String(earliest) + '|' + tickList.join(',');
     if (sig === SIM.lastSig.depth) return;
@@ -1964,17 +2175,34 @@
         Object.keys(ovs).sort().forEach(function (k) { bits.push('ov:' + k + ':' + ovs[k].price + ':' + ovs[k].change24); });
         pricesSig = bits.join('|');
       }
-      var holdingsSig = SIM.state && SIM.state.holdings ? JSON.stringify(SIM.state.holdings) : null;
-      var txSig = SIM.state && Array.isArray(SIM.state.transactions)
-        ? JSON.stringify(SIM.state.transactions.map(function (t) {
+      var accountIds = SIM.state ? allWalletAccountIds(s) : [];
+      var holdingsSig = null;
+      if (SIM.state) {
+        holdingsSig = accountIds.map(function (id) {
+          var l = accountLedger(SIM.state, id);
+          return id + '=' + JSON.stringify(l.holdings) + '|' + JSON.stringify(l.staking);
+        }).join('\n');
+      }
+      var txSig = null;
+      if (SIM.state && Array.isArray(SIM.state.transactions)) {
+        var evBits = [];
+        accountIds.forEach(function (id) {
+          (accountLedger(SIM.state, id).stakingEvents || []).forEach(function (ev) {
+            if (!ev) return;
+            evBits.push([id, ev.id || '', ev.kind || '', ev.assetName || '', ev.amount || '', ev.date || '', ev.txId || '', ev.address || ''].join('|'));
+          });
+        });
+        txSig = JSON.stringify(SIM.state.transactions.map(function (t) {
           return [
+            normalizeWalletAccountName(t.walletAccount),
             t.id, t.assetName, t.direction, t.kind || '', t.amount, t.date, t.txId, t.from, t.to,
             t.status || '', t.confirmAt || '', t.confirmedAt || '',
             Number.isFinite(Number(t.appliedDelta)) ? Number(t.appliedDelta) : '',
-            t.source || '', t.provider || '', t.orderId || '', t.fiatAmount || ''
+            t.source || '', t.provider || '', t.orderId || '', t.fiatAmount || '',
+            t.peerChannel || '', t.peerDelivery || '', t.peerTransferId || ''
           ];
-        }))
-        : null;
+        })) + '\n' + evBits.join(';');
+      }
       var histSig = SIM.history && SIM.history.bySymbol
         ? String(SIM.history.fetchedAt || 0) + ':' + Object.keys(SIM.history.bySymbol).length + '|ov:' + overrideHistorySig()
         : null;
@@ -2020,6 +2248,15 @@
     }
     if (force) {
       try { SIM.lastSig.enabled = enabledSignature(window.store.getState()); } catch (e) { /* ignore */ }
+    }
+    if (SIM.state) {
+      try {
+        var acctKey = nativeWalletAccountIds(currentStoreState()).join(',');
+        if (SIM.lastSig.accountIds !== acctKey) {
+          SIM.lastSig.accountIds = acctKey;
+          ensureIdentityExtraction();
+        }
+      } catch (eAcc) { /* ignore */ }
     }
     try { maybeEnsureHistoryDepth(); } catch (eDepth) { /* ignore */ }
     try { processIncomingNotifications(); } catch (e2) { /* ignore */ }
@@ -2158,6 +2395,7 @@
       refreshAssetCatalog(true);
 
       if (enabledSignature(s) !== SIM.lastSig.enabled) need = true;
+      if (nativeWalletAccountIds(s).join(',') !== (SIM.lastSig.accountIds || '')) need = true;
 
       // Rates must mirror live prices for every native asset ticker.
       if (SIM.market && SIM.market.prices) {
@@ -2204,35 +2442,84 @@
         }
       }
 
-      // Balances + optimistic balances must mirror simulated holdings and
-      // clear any previously-touched holdings that were removed.
+      // Balances + optimistic balances must mirror simulated holdings for
+      // every native portfolio and clear any previously-touched holdings that
+      // were removed.
       if (!need) {
-        var b = s.balances && s.balances.exodus_0 && s.balances.exodus_0.data;
-        var ob = s.optimisticBalances && s.optimisticBalances.exodus_0 && s.optimisticBalances.exodus_0.data;
-        if (!b || !ob) need = true;
-        else {
-          var names = Object.keys(mirrorBalanceNames());
+        var ids = nativeWalletAccountIds(s);
+        for (var ai = 0; ai < ids.length && !need; ai++) {
+          var acctId = ids[ai];
+          var balEntry = s.balances && s.balances[acctId];
+          var optEntry = s.optimisticBalances && s.optimisticBalances[acctId];
+          var b = balEntry && balEntry.data;
+          var ob = optEntry && optEntry.data;
+          if (!b || !ob || !balEntry.loaded) { need = true; break; }
+          var ledger = accountLedger(SIM.state, acctId);
+          var pendingBonus = pendingNativeEvmBonusByAsset(assets, acctId);
+          var names = Object.keys(mirrorBalanceNames(acctId));
           for (var j = 0; j < names.length; j++) {
             var name = names[j];
             if (!assets[name] || !assets[name].currency) continue;
-            var want = num(SIM.state.holdings[name], 0);
+            var want = num(ledger.holdings[name], 0);
             var bentry = b[name];
             var got = bentry && bentry.total ? toDefaultNumber(bentry.total) : NaN;
             if (!Number.isFinite(got) || Math.abs(got - want) > Math.max(1e-8, Math.abs(want) * 1e-8)) { need = true; break; }
+            var wantOpt = Math.max(0, want - num(pendingBonus[name], 0));
             var oe = ob[name];
             var ogot = oe && oe.balance ? toDefaultNumber(oe.balance) : NaN;
-            if (!Number.isFinite(ogot) || Math.abs(ogot - want) > Math.max(1e-8, Math.abs(want) * 1e-8)) { need = true; break; }
+            if (!Number.isFinite(ogot) || Math.abs(ogot - wantOpt) > Math.max(1e-8, Math.abs(wantOpt) * 1e-8)) { need = true; break; }
           }
         }
       }
 
-      // Fiat totals must match live portfolio value.
+      // Native txLog must be loaded for every native portfolio and contain the
+      // simulated transactions assigned to that portfolio.
+      if (!need) {
+        var tids = nativeWalletAccountIds(s);
+        for (var ti = 0; ti < tids.length && !need; ti++) {
+          var tid = tids[ti];
+          var tl = s.txLog && s.txLog[tid];
+          if (!tl || !tl.loaded || !tl.data) { need = true; break; }
+          var tlData = tl.data;
+          var txs = SIM.state.transactions || [];
+          for (var txi = 0; txi < txs.length; txi++) {
+            var rtx = txs[txi];
+            if (!rtx || normalizeWalletAccountName(rtx.walletAccount) !== tid) continue;
+            if (!tlData[rtx.assetName]) { need = true; break; }
+            if (rtx.kind === 'swap') {
+              var fromKey = simAssetKey(rtx.swapFromAsset);
+              if (!tlData[fromKey]) { need = true; break; }
+            }
+          }
+          if (need) break;
+          var evs = accountLedger(SIM.state, tid).stakingEvents || [];
+          for (var ei = 0; ei < evs.length; ei++) {
+            var ev = evs[ei];
+            if (ev && ev.assetName && !tlData[simAssetKey(ev.assetName)]) { need = true; break; }
+          }
+        }
+      }
+
+      // Fiat totals must match live portfolio value for every portfolio and
+      // across all portfolios.
       if (!need && SIM.market && SIM.market.prices) {
         var fb = s.fiatBalances && s.fiatBalances.optimisticData;
-        var expected = portfolioTotalUsd();
-        if (expected > 0) {
-          var gotFiat = fb && fb.totals && fb.totals.balance ? toDefaultNumber(fb.totals.balance) : NaN;
-          if (!Number.isFinite(gotFiat) || Math.abs(gotFiat - expected) > Math.max(0.02, expected * 1e-5)) need = true;
+        if (!fb) need = true;
+        else {
+          var fids = nativeWalletAccountIds(s);
+          for (var fi = 0; fi < fids.length; fi++) {
+            var fid = fids[fi];
+            var fentry = fb.byWalletAccount && fb.byWalletAccount[fid];
+            if (!fentry || !fentry.balance) { need = true; break; }
+            var wantAcc = portfolioTotalUsd(fid);
+            var gotAcc = toDefaultNumber(fentry.balance);
+            if (!Number.isFinite(gotAcc) || Math.abs(gotAcc - wantAcc) > Math.max(0.02, wantAcc * 1e-5)) { need = true; break; }
+          }
+          if (!need) {
+            var expected = portfolioTotalUsdAll();
+            var gotFiat = fb.totals && fb.totals.balance ? toDefaultNumber(fb.totals.balance) : NaN;
+            if (!Number.isFinite(gotFiat) || Math.abs(gotFiat - expected) > Math.max(0.02, expected * 1e-5)) need = true;
+          }
         }
       }
     } catch (err) {
@@ -2335,7 +2622,7 @@
               title: String(title || 'Receiving...'),
               asset: asset,
               amount: amountText,
-              walletAccount: 'exodus_0'
+              walletAccount: normalizeWalletAccountName(tx.walletAccount)
             }
           });
           shown = true;
@@ -2345,6 +2632,689 @@
       }
     }
     if (!shown) showSideNotification(title, amountText, ticker, assetName);
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Exodus Test People (private hashed registry + local relay)              */
+  /* ----------------------------------------------------------------------- */
+
+  function peerInitials(name) {
+    var parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return 'XT';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+  }
+
+  function peerTimeLabel(ms) {
+    var d = new Date(Number(ms) || 0);
+    if (!Number.isFinite(d.getTime())) return '';
+    try {
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (e) {
+      return d.toISOString().slice(11, 19);
+    }
+  }
+
+  function copyWithFallback(text, done) {
+    var ok = function () { if (done) done(true); };
+    var fail = function () { if (legacyCopyText(text)) ok(); else if (done) done(false); };
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(ok, fail);
+      } else fail();
+    } catch (e) { fail(); }
+  }
+
+  function handleAutoUpdateStatus(update, prevState) {
+    if (!update) return;
+    var st = String(update.state || '');
+    var ver = String(update.latestVersion || update.version || '');
+    var key = st + '|' + ver + '|' + String(update.downloadedBytes || 0);
+    if (SIM._updateNoticeKey === key) return;
+    // Only announce meaningful transitions (automatic, no buttons).
+    if (st === 'downloading' && prevState !== 'downloading') {
+      SIM._updateNoticeKey = key;
+      showPeerNotice('Exodus Test update', 'Downloading version ' + ver + ' automatically. Your portfolio data stays safe.', false);
+      return;
+    }
+    if (st === 'ready' && prevState !== 'ready') {
+      SIM._updateNoticeKey = key;
+      showPeerNotice('Exodus Test update', 'Version ' + ver + ' downloaded. Restarting automatically to finish updating...', false);
+      return;
+    }
+    if (st === 'applying' && prevState !== 'applying') {
+      SIM._updateNoticeKey = key;
+      showPeerNotice('Exodus Test update', 'Installing version ' + ver + ' now. Exodus Test will reopen automatically.', false);
+      return;
+    }
+    if (st === 'error' && prevState !== 'error' && update.error) {
+      SIM._updateNoticeKey = key;
+      showPeerNotice('Exodus Test update', 'Automatic update failed: ' + String(update.error), true);
+      return;
+    }
+  }
+
+  function showPeerNotice(title, text, isError) {
+    if (!document.body) return;
+    var host = document.getElementById('xt-side-toasts');
+    if (!host) {
+      host = h('div', { id: 'xt-side-toasts', class: 'xt-side-toasts' });
+      document.body.appendChild(host);
+    }
+    var el = h('div', { class: 'xt-side-toast xt-side-toast--notice' + (isError ? ' is-error' : ' is-ok'), role: 'status' },
+      h('div', { class: 'xt-side-toast__icon xt-side-toast__icon--notice' }, isError ? '!' : '\u2713'),
+      h('div', { class: 'xt-side-toast__body' },
+        h('div', { class: 'xt-side-toast__title' }, String(title || '')),
+        h('div', { class: 'xt-side-toast__amount' }, String(text || ''))
+      )
+    );
+    host.appendChild(el);
+    requestAnimationFrame(function () { el.classList.add('is-visible'); });
+    setTimeout(function () {
+      el.classList.remove('is-visible');
+      setTimeout(function () {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      }, 260);
+    }, isError ? 6500 : 4200);
+  }
+
+  function applyNetwork(net) {
+    if (!net || typeof net !== 'object') return;
+    SIM.network = net;
+    try {
+      if (SIM.add && SIM.add.open) renderPeerCard();
+    } catch (e) { /* ignore peer card render errors */ }
+  }
+
+  function setPeerCardMessage(message, isError) {
+    var els = SIM.addEls;
+    if (!els || !els.peerMsg) return;
+    if (SIM.peerCard.msgTimer) {
+      clearTimeout(SIM.peerCard.msgTimer);
+      SIM.peerCard.msgTimer = null;
+    }
+    if (!message) {
+      els.peerMsg.hidden = true;
+      els.peerMsg.textContent = '';
+      els.peerMsg.classList.remove('is-error', 'is-ok');
+      return;
+    }
+    els.peerMsg.hidden = false;
+    els.peerMsg.textContent = String(message);
+    els.peerMsg.classList.toggle('is-error', !!isError);
+    els.peerMsg.classList.toggle('is-ok', !isError);
+    SIM.peerCard.msgTimer = setTimeout(function () {
+      SIM.peerCard.msgTimer = null;
+      try { setPeerCardMessage('', false); } catch (e) { /* ignore */ }
+    }, isError ? 6000 : 4000);
+  }
+
+  // Peer records and identity snapshots split addresses by native portfolio
+  // (exodus_0, exodus_1, ...); accept the legacy flat map too.
+  function flattenPeerAccountMap(map) {
+    var out = {};
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
+    var keys = Object.keys(map);
+    var nested = keys.some(function (k) {
+      return WALLET_ACCOUNT_RE.test(k) && map[k] && typeof map[k] === 'object' && !Array.isArray(map[k]);
+    });
+    if (!nested) {
+      out.exodus_0 = {};
+      keys.forEach(function (k) { out.exodus_0[k] = map[k]; });
+      return out;
+    }
+    keys.forEach(function (k) {
+      if (!WALLET_ACCOUNT_RE.test(k)) return;
+      var v = map[k];
+      if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = v;
+    });
+    return out;
+  }
+
+  function peerIdentityAddressAccounts(identity) {
+    var out = {};
+    if (!identity || typeof identity !== 'object') return out;
+    var accounts = identity.accounts && typeof identity.accounts === 'object' && !Array.isArray(identity.accounts)
+      ? identity.accounts : null;
+    if (accounts) {
+      Object.keys(accounts).forEach(function (id) {
+        if (!WALLET_ACCOUNT_RE.test(id)) return;
+        var data = accounts[id] && typeof accounts[id] === 'object' ? accounts[id] : {};
+        var addrs = data.addresses && typeof data.addresses === 'object' && !Array.isArray(data.addresses)
+          ? data.addresses : {};
+        out[id] = {
+          label: data.label || '',
+          index: Number.isFinite(Number(data.index)) ? Number(data.index) : (Number(id.slice(7)) || 0),
+          addresses: addrs
+        };
+      });
+    }
+    if (!Object.keys(out).length && identity.addresses && typeof identity.addresses === 'object' && !Array.isArray(identity.addresses)) {
+      out.exodus_0 = { label: 'Exodus', index: 0, addresses: identity.addresses };
+    }
+    return out;
+  }
+
+  function renderPeerOwnAddress() {
+    var els = SIM.addEls;
+    if (!els || !els.peerOwnAssetSel || !els.peerOwnAddress) return;
+    var net = SIM.network;
+    var accounts = peerIdentityAddressAccounts(net && net.identity);
+    var acctIds = sortWalletAccountIds(Object.keys(accounts));
+    if (!SIM.peerCard.selectedAccount || acctIds.indexOf(SIM.peerCard.selectedAccount) === -1) {
+      var activeId = activeWalletAccountId();
+      SIM.peerCard.selectedAccount = acctIds.indexOf(activeId) !== -1 ? activeId : (acctIds[0] || 'exodus_0');
+    }
+    if (els.peerOwnAccountSel) {
+      var acctSig = acctIds.map(function (id) {
+        return id + ':' + (accounts[id].label || '') + ':' + Object.keys(accounts[id].addresses || {}).length;
+      }).join('|');
+      if (acctSig !== SIM.peerCard.acctSig) {
+        SIM.peerCard.acctSig = acctSig;
+        clearNode(els.peerOwnAccountSel);
+        if (!acctIds.length) {
+          els.peerOwnAccountSel.appendChild(h('option', { value: '' }, 'No portfolios'));
+        } else {
+          acctIds.forEach(function (id) {
+            var label = accounts[id].label || ('Portfolio ' + (Number(id.slice(7)) || 0));
+            els.peerOwnAccountSel.appendChild(h('option', { value: id }, label + ' (' + id + ')'));
+          });
+        }
+      }
+      els.peerOwnAccountSel.value = SIM.peerCard.selectedAccount;
+      els.peerOwnAccountSel.disabled = !acctIds.length;
+    }
+    var acctData = accounts[SIM.peerCard.selectedAccount] || { addresses: {} };
+    var addrs = acctData.addresses || {};
+    var names = Object.keys(addrs).sort();
+    var sig = SIM.peerCard.selectedAccount + '|' + names.join('|');
+    if (sig !== SIM.peerCard.selSig) {
+      SIM.peerCard.selSig = sig;
+      clearNode(els.peerOwnAssetSel);
+      if (!names.length) {
+        els.peerOwnAssetSel.appendChild(h('option', { value: '' }, 'No addresses extracted yet'));
+      } else {
+        names.forEach(function (n) {
+          var tick = (assetTicker(n) || n || '').toUpperCase();
+          els.peerOwnAssetSel.appendChild(h('option', { value: n }, assetDisplayName(n) + ' (' + tick + ')'));
+        });
+      }
+      if (!SIM.peerCard.selectedAsset || names.indexOf(SIM.peerCard.selectedAsset) === -1) {
+        SIM.peerCard.selectedAsset = names[0] || '';
+      }
+      els.peerOwnAssetSel.value = SIM.peerCard.selectedAsset;
+    }
+    var sel = SIM.peerCard.selectedAsset;
+    var addr = sel && addrs[sel] ? String(addrs[sel]) : '';
+    els.peerOwnAddress.textContent = addr || 'Waiting for native wallet addresses\u2026';
+    els.peerOwnAddress.classList.toggle('is-empty', !addr);
+    els.peerOwnAddress.title = addr || '';
+    els.peerOwnAssetSel.disabled = !names.length;
+    if (els.peerOwnCopyBtn) els.peerOwnCopyBtn.disabled = !addr;
+  }
+
+  function savePeerName() {
+    var els = SIM.addEls;
+    if (!els || !els.peerNameInput || SIM.peerCard.busy) return;
+    var name = String(els.peerNameInput.value || '').replace(/\s+/g, ' ').trim();
+    if (!name) {
+      setPeerCardMessage('Enter a display name.', true);
+      return;
+    }
+    if (name.length > 48) {
+      setPeerCardMessage('Display name must be 48 characters or fewer.', true);
+      return;
+    }
+    SIM.peerCard.busy = true;
+    if (els.peerNameSaveBtn) els.peerNameSaveBtn.disabled = true;
+    simAction('updateIdentity', { name: name }).then(function (res) {
+      SIM.peerCard.busy = false;
+      if (els.peerNameSaveBtn) els.peerNameSaveBtn.disabled = false;
+      if (res && res.network) applyNetwork(res.network);
+      if (!res || !res.ok) {
+        setPeerCardMessage((res && res.error) || 'Could not save the display name.', true);
+        return;
+      }
+      SIM.peerCard.nameDirty = false;
+      if (els.peerNameInput && res.network && res.network.identity) {
+        els.peerNameInput.value = res.network.identity.name;
+      }
+      renderPeerCard();
+      setPeerCardMessage(res.changed ? 'Display name saved. Your record updates in the private registry.' : 'Display name is unchanged.', false);
+    });
+  }
+
+  function refreshPeerNetwork() {
+    var els = SIM.addEls;
+    if (!els || SIM.peerCard.busy) return;
+    try { ensureIdentityExtraction(); } catch (eExtract) { /* ignore */ }
+    SIM.peerCard.busy = true;
+    var btn = els.peerRefreshBtn;
+    if (btn) { btn.disabled = true; btn.textContent = 'Refreshing\u2026'; }
+    setPeerCardMessage('Refreshing registry and local relay\u2026', false);
+    simAction('refreshNetwork', {}).then(function (res) {
+      SIM.peerCard.busy = false;
+      if (btn) { btn.disabled = false; btn.textContent = 'Refresh Now'; }
+      if (res && res.network) applyNetwork(res.network);
+      if (!res || !res.ok) {
+        setPeerCardMessage((res && res.error) || 'Could not refresh the registry.', true);
+        return;
+      }
+      var sync = res.network && res.network.sync ? res.network.sync : {};
+      if (sync.enabled && sync.lastRefreshError) setPeerCardMessage('Registry refresh: ' + sync.lastRefreshError, true);
+      else if (sync.enabled && sync.lastPublishError) setPeerCardMessage('Registry publish: ' + sync.lastPublishError, true);
+      else setPeerCardMessage('Registry refreshed.', false);
+      renderPeerCard();
+    });
+  }
+
+  function renderPeerCard() {
+    var els = SIM.addEls;
+    if (!els || !els.peerCard) return;
+    var net = SIM.network || {};
+    var identity = net.identity && typeof net.identity === 'object' ? net.identity : null;
+    var sync = net.sync && typeof net.sync === 'object' ? net.sync : {};
+    var relay = net.relay && typeof net.relay === 'object' ? net.relay : {};
+
+    if (els.peerNameInput) {
+      if (!identity) {
+        els.peerNameInput.value = '';
+        els.peerNameInput.disabled = true;
+      } else {
+        els.peerNameInput.disabled = false;
+        els.peerNameInput.maxLength = 48;
+        if (!SIM.peerCard.nameDirty && document.activeElement !== els.peerNameInput) {
+          els.peerNameInput.value = identity.name || '';
+        }
+      }
+    }
+    if (els.peerNameSaveBtn) els.peerNameSaveBtn.disabled = !identity || SIM.peerCard.busy;
+    if (els.peerOwnAvatar) els.peerOwnAvatar.textContent = peerInitials(identity ? identity.name : '');
+    if (els.peerIdText) els.peerIdText.textContent = identity ? identity.peerId : '\u2014';
+    if (els.peerIdCopyBtn) els.peerIdCopyBtn.disabled = !identity;
+    renderPeerOwnAddress();
+
+    if (els.peerSyncPills) {
+      clearNode(els.peerSyncPills);
+      var pill = function (text, tone) {
+        return h('span', { class: 'xt-peer-pill' + (tone ? ' is-' + tone : '') }, text);
+      };
+      if (!sync.enabled) els.peerSyncPills.appendChild(pill('GitHub off', 'off'));
+      else if (sync.authenticated) els.peerSyncPills.appendChild(pill('GitHub connected', 'ok'));
+      else els.peerSyncPills.appendChild(pill('GitHub read-only', 'warn'));
+      if (sync.refreshing) els.peerSyncPills.appendChild(pill('Refreshing\u2026', 'info'));
+      if (sync.publishing) els.peerSyncPills.appendChild(pill('Publishing\u2026', 'info'));
+      els.peerSyncPills.appendChild(pill(relay.available ? 'Local relay ready' : 'Local relay unavailable', relay.available ? 'ok' : 'off'));
+    }
+
+    if (els.peerSync) {
+      clearNode(els.peerSync);
+      var line = function (text, cls) {
+        els.peerSync.appendChild(h('div', { class: 'xt-peer-sync-line' + (cls ? ' ' + cls : '') }, text));
+      };
+      if (!sync.enabled) {
+        line('Private GitHub sync is off. Same-PC relay still delivers between profiles on this computer.', 'is-warn');
+      } else {
+        line('Private registry: ' + (sync.repo || '') + ' @ ' + (sync.branch || 'main') + '.', '');
+        if (!sync.authenticated) {
+          line('No GitHub write access on this PC yet. Add a token or sign in with Git Credential Manager to publish and deliver through GitHub.', 'is-warn');
+        }
+        if (sync.lastRefreshAt) {
+          line((sync.lastRefreshOk ? 'Last refresh ' : 'Last refresh failed ') + peerTimeLabel(sync.lastRefreshAt) +
+            (sync.lastRefreshError ? ': ' + sync.lastRefreshError : '.'), sync.lastRefreshOk ? '' : 'is-error');
+        }
+        if (sync.lastPublishAt) {
+          line((sync.lastPublishOk ? 'Last publish ' : 'Last publish failed ') + peerTimeLabel(sync.lastPublishAt) +
+            (sync.lastPublishError ? ': ' + sync.lastPublishError : '.'), sync.lastPublishOk ? '' : 'is-error');
+        }
+        if (!sync.lastRefreshAt && !sync.lastPublishAt) line('Waiting for the first registry sync\u2026', '');
+      }
+    }
+
+    var peers = Array.isArray(net.peers) ? net.peers : [];
+    if (els.peerCount) els.peerCount.textContent = String(peers.length);
+    if (!els.peerPeersList) return;
+    clearNode(els.peerPeersList);
+    if (!peers.length) {
+      els.peerPeersList.appendChild(h('div', { class: 'xt-empty xt-empty--soft xt-peer-empty' },
+        'No other Exodus Test users yet. When another wallet publishes its receive addresses to your private registry or the local relay, it appears here. Sending still happens only through the native Send flow.'
+      ));
+      return;
+    }
+    peers.forEach(function (peer) {
+      if (!peer || !peer.peerId) return;
+      var hashAccounts = flattenPeerAccountMap(peer.addressHashes);
+      var addrAccounts = flattenPeerAccountMap(peer.addresses);
+      var assetSet = {};
+      var acctSet = {};
+      Object.keys(hashAccounts).forEach(function (acct) {
+        acctSet[acct] = true;
+        Object.keys(hashAccounts[acct] || {}).forEach(function (a) { assetSet[a] = true; });
+      });
+      Object.keys(addrAccounts).forEach(function (acct) {
+        acctSet[acct] = true;
+        Object.keys(addrAccounts[acct] || {}).forEach(function (a) { assetSet[a] = true; });
+      });
+      var assetNames = Object.keys(assetSet).sort();
+      var portfolioCount = Object.keys(acctSet).length;
+      var chips = assetNames.slice(0, 10).map(function (a) {
+        var tick = (assetTicker(a) || a || '').toUpperCase().slice(0, 6);
+        return h('span', { class: 'xt-peer-asset-chip', title: 'Registered receive address for ' + assetDisplayName(a) }, tick);
+      });
+      if (assetNames.length > 10) chips.push(h('span', { class: 'xt-peer-asset-chip is-more' }, '+' + (assetNames.length - 10)));
+      var channel = peer.channel === 'relay' ? 'relay' : 'github';
+      var badges = [
+        h('span', { class: 'xt-peer-badge is-' + channel }, channel === 'relay' ? 'local relay' : 'GitHub')
+      ];
+      if (portfolioCount > 1) badges.push(h('span', { class: 'xt-peer-badge is-github' }, portfolioCount + ' portfolios'));
+      els.peerPeersList.appendChild(h('div', { class: 'xt-peer-person', 'data-peer-id': peer.peerId },
+        h('div', { class: 'xt-peer-avatar', 'aria-hidden': 'true' }, peerInitials(peer.name)),
+        h('div', { class: 'xt-peer-person-main' },
+          h('div', { class: 'xt-peer-person-top' },
+            h('span', { class: 'xt-peer-person-name' }, peer.name || 'Exodus Test User'),
+            h('span', { class: 'xt-peer-person-badges' }, badges)
+          ),
+          h('div', { class: 'xt-peer-person-meta' },
+            h('code', { class: 'xt-peer-id' }, peer.peerId),
+            chips.length ? h('span', { class: 'xt-peer-person-assets' }, chips) : null
+          ),
+          h('div', { class: 'xt-peer-person-note' }, 'Raw receive addresses + hashes are in the private registry \u2014 paste one in native Send to pay them.')
+        )
+      ));
+    });
+  }
+
+  /* ---- On-open receive address extraction (all portfolios, raw + hash) --- */
+
+  // Resolve the native walletAccount record for a specific portfolio id. The
+  // address provider needs the full native record, not a bare { id } object.
+  function peerWalletAccountRecord(id) {
+    var st = currentStoreState();
+    var want = normalizeWalletAccountName(id);
+    var wa = null;
+    var consider = function (cand) {
+      if (wa || !cand || typeof cand !== 'object') return;
+      if (cand.walletAccount && typeof cand.walletAccount === 'object') cand = cand.walletAccount;
+      // The native selector returns a full walletAccount record whose own
+      // `id` getter can be undefined in this build; require the full shape
+      // instead of a bare { id } fallback, which the address provider rejects.
+      if (walletAccountIdOf(cand) !== want) return;
+      if (Object.keys(cand).length >= 3) wa = cand;
+    };
+    try {
+      var wsel = window.selectors && window.selectors.walletAccounts;
+      if (wsel && typeof wsel.get === 'function') {
+        var got = wsel.get(st);
+        if (typeof got === 'function') consider(got(want));
+        else if (got && typeof got === 'object') consider(got[want] || null);
+      }
+      if (!wa && wsel && typeof wsel.active === 'function') consider(wsel.active(st) || null);
+    } catch (e) { /* ignore */ }
+    if (!wa && st && st.walletAccounts) {
+      consider(st.walletAccounts.data && st.walletAccounts.data[want]);
+      consider(st.walletAccounts.byId && st.walletAccounts.byId[want]);
+    }
+    return wa;
+  }
+
+  function peerAccountMeta(id) {
+    var acct = normalizeWalletAccountName(id);
+    var rec = null;
+    var st = currentStoreState();
+    try {
+      rec = st && st.walletAccounts && st.walletAccounts.data ? st.walletAccounts.data[acct] : null;
+      if (!rec && st && st.walletAccounts && st.walletAccounts.byId) rec = st.walletAccounts.byId[acct];
+    } catch (e) { rec = null; }
+    var index = Number(acct.slice(7)) || 0;
+    if (rec && Number.isFinite(Number(rec.index)) && Number(rec.index) >= 0) index = Math.floor(Number(rec.index));
+    var label = rec && typeof rec.label === 'string' && rec.label.trim()
+      ? rec.label.replace(/\s+/g, ' ').trim().slice(0, 48)
+      : (index === 0 ? 'Exodus' : 'Portfolio ' + index);
+    return { id: acct, label: label, index: index };
+  }
+
+  function peerNativeAccountSig() {
+    return nativeWalletAccountIds(currentStoreState()).filter(function (id) {
+      return !!peerWalletAccountRecord(id);
+    }).join(',');
+  }
+
+  function peerExtractTimeout(promise, ms, label) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(new Error(label || 'timeout'));
+      }, ms);
+      Promise.resolve(promise).then(function (value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }, function (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  function peerExtractAssetNames() {
+    var assets = getAssets();
+    return Object.keys(assets).filter(function (name) {
+      if (!name || name === CASH_NAME) return false;
+      var a = assets[name];
+      return !!(a && (a.currency || a.name));
+    }).sort();
+  }
+
+  async function extractIdentityAddresses() {
+    var ex = SIM.identityExtract;
+    if (!SIM.ready || ex.running) return;
+    ex.running = true;
+    if (ex.timer) { clearTimeout(ex.timer); ex.timer = null; }
+    ex.attempts++;
+    try {
+      var wr = globalThis.__exodusWebpackRequire || window.__exodusWebpackRequire;
+      var H = wr && wr(25) && wr(25).default;
+      if (!H || !H.addressProvider || typeof H.addressProvider.getReceiveAddress !== 'function') {
+        throw new Error('address provider not ready');
+      }
+      var names = peerExtractAssetNames();
+      if (!names.length) throw new Error('assets not ready');
+      var st = currentStoreState();
+      var nativeIds = nativeWalletAccountIds(st);
+      ex.nativeSig = peerNativeAccountSig();
+      var targets = [];
+      var hasRecord = {};
+      nativeIds.forEach(function (id) {
+        var wa = peerWalletAccountRecord(id);
+        if (!wa) return;
+        hasRecord[id] = true;
+        targets.push({ id: id, wa: wa });
+      });
+      if (!targets.length) throw new Error('wallet account not ready');
+      var resultsByAcct = {};
+      nativeIds.forEach(function (id) { resultsByAcct[id] = {}; });
+      var queue = [];
+      targets.forEach(function (t) {
+        for (var ni = 0; ni < names.length; ni++) queue.push({ acct: t.id, name: names[ni], wa: t.wa });
+      });
+      var failed = 0;
+      var firstError = '';
+      var errorCounts = {};
+      var acctFailed = {};
+      var noteError = function (err) {
+        var msg = err && err.message ? String(err.message) : String(err || 'unknown error');
+        msg = msg.replace(/\s+/g, ' ').trim().slice(0, 160);
+        if (!firstError) firstError = msg;
+        errorCounts[msg] = (errorCounts[msg] || 0) + 1;
+      };
+      var worker = async function () {
+        while (queue.length) {
+          var job = queue.shift();
+          try {
+            var r = await peerExtractTimeout(Promise.resolve().then(function () {
+              return H.addressProvider.getReceiveAddress({ assetName: job.name, walletAccount: job.wa, useCache: true });
+            }), 1500, 'receive address timeout');
+            var addr = '';
+            if (typeof r === 'string') addr = r.trim();
+            else if (r && typeof r.toString === 'function') {
+              var str = r.toString();
+              if (typeof str === 'string' && str !== '[object Object]') addr = str.trim();
+            }
+            if (addr && addr.length >= 6 && addr.length <= 240 && /^[\x20-\x7e]+$/.test(addr)) {
+              resultsByAcct[job.acct][job.name] = addr;
+            } else {
+              failed++;
+              acctFailed[job.acct] = (acctFailed[job.acct] || 0) + 1;
+              noteError(new Error('invalid/empty address result'));
+            }
+          } catch (e) {
+            failed++;
+            acctFailed[job.acct] = (acctFailed[job.acct] || 0) + 1;
+            noteError(e);
+          }
+        }
+      };
+      var workers = [];
+      for (var wi = 0; wi < Math.min(16, queue.length); wi++) workers.push(worker());
+      await Promise.all(workers);
+      ex.lastAt = Date.now();
+      var now = Date.now();
+      var found = 0;
+      var accountDiag = {};
+      nativeIds.forEach(function (id) {
+        var n = Object.keys(resultsByAcct[id] || {}).length;
+        found += n;
+        accountDiag[id] = { found: n, failed: acctFailed[id] || 0, hasRecord: !!hasRecord[id] };
+      });
+      var curAccounts = peerIdentityAddressAccounts(SIM.network && SIM.network.identity);
+      var changed = !SIM.network;
+      nativeIds.forEach(function (acct) {
+        var curMap = curAccounts[acct] && curAccounts[acct].addresses ? curAccounts[acct].addresses : {};
+        var nextMap = resultsByAcct[acct] || {};
+        Object.keys(nextMap).forEach(function (k) { if (curMap[k] !== nextMap[k]) changed = true; });
+        if (!curAccounts[acct] && Object.keys(nextMap).length > 0) changed = true;
+      });
+      // Portfolios removed from the native wallet must disappear from the
+      // published identity too.
+      Object.keys(curAccounts).forEach(function (acct) {
+        if (nativeIds.indexOf(acct) === -1) changed = true;
+      });
+      var emptyAccounts = nativeIds.filter(function (id) {
+        return Object.keys(resultsByAcct[id] || {}).length === 0;
+      });
+      // Bounded diagnostics only: never any raw addresses.
+      var errorList = Object.keys(errorCounts).slice(0, 6).map(function (k) { return k + ' x' + errorCounts[k]; });
+      window.__xtExtractDiag = {
+        attempts: ex.attempts,
+        at: now,
+        accountsCount: nativeIds.length,
+        names: names.length,
+        accounts: accountDiag,
+        emptyAccounts: emptyAccounts.length,
+        found: found,
+        failed: failed,
+        changed: changed,
+        firstError: firstError || '',
+        errors: errorList
+      };
+      if (found === 0) {
+        console.warn('[Exodus Test] receive address extraction found none (' + nativeIds.length + ' portfolio(s), ' + names.length + ' assets): ' + (firstError || 'no detail'));
+      } else if ((ex.best || 0) === 0 || found > ex.best) {
+        console.log('[Exodus Test] receive address extraction: ' + found + ' addresses across ' + nativeIds.length + ' portfolio(s) available.');
+      }
+      if (found > 0 && changed) {
+        var accountsPayload = {};
+        nativeIds.forEach(function (acct) {
+          var meta = peerAccountMeta(acct);
+          accountsPayload[acct] = {
+            id: meta.id,
+            label: meta.label,
+            index: meta.index,
+            addresses: resultsByAcct[acct] || {}
+          };
+        });
+        var payload = { accounts: accountsPayload };
+        if (accountsPayload.exodus_0) payload.addresses = accountsPayload.exodus_0.addresses;
+        var res = await simAction('updateIdentity', payload);
+        if (res && res.network) applyNetwork(res.network);
+      }
+      var prevBest = ex.best || 0;
+      ex.best = Math.max(prevBest, found);
+      var improved = found > prevBest;
+      var schedule = function (delayMs) {
+        if (ex.timer) clearTimeout(ex.timer);
+        ex.timer = setTimeout(function () { ex.timer = null; try { extractIdentityAddresses(); } catch (e) {} }, delayMs || 3000);
+      };
+      if (found === 0 || emptyAccounts.length > 0) {
+        // Native chain providers and address caches can take well over a minute
+        // to warm up after launch (or after a new portfolio is created), so keep
+        // retrying cheaply for ~5 minutes until every portfolio has addresses.
+        if (ex.attempts < 100) schedule();
+        else ex.done = true;
+      } else if (failed > 0) {
+        // Follow up a few times while providers are still warming up, then stop.
+        // Unsupported asset sources fail instantly on every pass and are skipped.
+        if (improved) ex.stablePasses = 0;
+        else ex.stablePasses = (ex.stablePasses || 0) + 1;
+        if ((improved || ex.stablePasses < 3) && ex.attempts < 140) schedule();
+        else ex.done = true;
+      } else {
+        ex.done = true;
+      }
+      var endSig = peerNativeAccountSig();
+      if (endSig !== ex.nativeSig) {
+        ex.nativeSig = endSig;
+        ex.done = false;
+        schedule(1500);
+      }
+    } catch (e) {
+      ex.lastAt = Date.now();
+      var msg = String(e && e.message || e).slice(0, 160);
+      window.__xtExtractDiag = { attempts: ex.attempts, at: ex.lastAt, error: msg, found: 0 };
+      if (ex.attempts < 100) {
+        ex.timer = setTimeout(function () { ex.timer = null; try { extractIdentityAddresses(); } catch (e2) {} }, 3000);
+      } else {
+        ex.done = true;
+      }
+    } finally {
+      ex.running = false;
+    }
+  }
+
+  function ensureIdentityExtraction() {
+    if (!SIM.ready) return;
+    var ex = SIM.identityExtract;
+    if (ex.running) return;
+    var nativeSig = peerNativeAccountSig();
+    if (ex.nativeSig !== nativeSig) {
+      ex.nativeSig = nativeSig;
+      ex.done = false;
+      if (ex.attempts >= 100) ex.attempts = 0;
+      ex.stablePasses = 0;
+    }
+    var diag = window.__xtExtractDiag || {};
+    var found = num(diag.found, 0);
+    if (ex.done && found > 0) return;
+    var now = Date.now();
+    if (ex.lastAt && now - ex.lastAt < 4000) {
+      if (!ex.timer && !ex.done) {
+        var wait = 4000 - (now - ex.lastAt) + 50;
+        ex.timer = setTimeout(function () {
+          ex.timer = null;
+          try { ensureIdentityExtraction(); } catch (e) { /* ignore */ }
+        }, wait);
+      }
+      return;
+    }
+    if (ex.attempts >= 100) ex.attempts = 80; // allow a fresh burst on explicit refresh
+    if (ex.timer) { clearTimeout(ex.timer); ex.timer = null; }
+    ex.stablePasses = 0;
+    try { extractIdentityAddresses(); } catch (e) { /* ignore */ }
   }
 
   /* ----------------------------------------------------------------------- */
@@ -2404,6 +3374,16 @@
         return;
       }
       if (tx.status === 'failed') return;
+      if (tx.kind === 'peer' || tx.kind === 'own') {
+        // Peer transfers (and sends to another portfolio of this wallet) wait
+        // the standard Receiving... time, then confirm. Once confirmed they get
+        // one "Received from <sender address>" toast; existing ones are
+        // baselined above so reopening the wallet stays silent.
+        if (tn.confirmed[key]) return;
+        tn.confirmed[key] = true;
+        if (SIM.notify.toast !== false) notifyIncoming('Received from ' + (tx.from || 'someone'), tx);
+        return;
+      }
       if (tn.pending[key]) {
         if (!tn.confirmed[key]) {
           tn.confirmed[key] = true;
@@ -2437,6 +3417,7 @@
         applyAll(false);
         if (SIM.add.open) renderAddDynamic();
       }
+      if (res && res.network) applyNetwork(res.network);
       return res;
     }, function (err) {
       return { ok: false, error: String(err && err.message ? err.message : err) };
@@ -2573,20 +3554,23 @@
     };
   }
 
-  function countHeldAll() {
-    return portfolioAssetNames().length;
+  function countHeldAll(acct) {
+    return portfolioAssetNames(acct).length;
   }
 
-  function allTransactions() {
-    return SIM.state && Array.isArray(SIM.state.transactions) ? SIM.state.transactions.slice() : [];
+  function allTransactions(acct) {
+    var list = SIM.state && Array.isArray(SIM.state.transactions) ? SIM.state.transactions.slice() : [];
+    if (acct === '*') return list;
+    var id = resolveAccountArg(acct);
+    return list.filter(function (t) { return t && normalizeWalletAccountName(t.walletAccount) === id; });
   }
 
-  function pendingTransactions() {
-    return allTransactions().filter(function (t) { return pendingTxState(t).isPending; });
+  function pendingTransactions(acct) {
+    return allTransactions(acct).filter(function (t) { return pendingTxState(t).isPending; });
   }
 
-  function sortedTransactions() {
-    var txs = allTransactions();
+  function sortedTransactions(acct) {
+    var txs = allTransactions(acct);
     txs.sort(function (a, b) {
       var ta = new Date(a.date).getTime();
       var tb = new Date(b.date).getTime();
@@ -2598,10 +3582,11 @@
     return txs;
   }
 
-  function computePortfolio() {
+  function computePortfolio(acct) {
+    var id = resolveAccountArg(acct);
     var list = [];
-    portfolioAssetNames().forEach(function (name) {
-      var qty = totalUnitsOf(name);
+    portfolioAssetNames(id).forEach(function (name) {
+      var qty = totalUnitsOf(name, id);
       if (!(qty > 0)) return;
       var pm = assetPriceMeta(name);
       var value = pm.price !== null ? qty * pm.price : 0;
@@ -2611,9 +3596,9 @@
         label: assetDisplayName(name),
         ticker: assetTicker(name) || pm.ticker,
         qty: qty,
-        available: holdingOf(name),
-        staked: stakedUnitsOf(name),
-        rewards: accruedRewardsOf(name),
+        available: holdingOf(name, id),
+        staked: stakedUnitsOf(name, id),
+        rewards: accruedRewardsOf(name, id),
         price: pm.price,
         change24: pm.change24,
         value: value,
@@ -3511,8 +4496,113 @@
       );
     });
 
+    /* Exodus Test People card (private hashed registry + local relay) */
+    var peerOwnAvatar = h('div', { class: 'xt-peer-avatar xt-peer-avatar--me', id: 'xt-peer-own-avatar', 'aria-hidden': 'true' }, 'XT');
+    var peerNameInput = h('input', {
+      class: 'xt-input xt-peer-name-input', id: 'xt-peer-name', type: 'text', maxlength: '48',
+      autocomplete: 'off', spellcheck: false, placeholder: 'Your display name', 'aria-label': 'Your Exodus Test display name',
+      oninput: function () { SIM.peerCard.nameDirty = true; },
+      onkeydown: function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); savePeerName(); }
+      }
+    });
+    var peerNameSaveBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--primary xt-btn--sm2', id: 'xt-peer-name-save', title: 'Save display name',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); savePeerName(); }
+    }, 'Save Name');
+    var peerIdText = h('code', { class: 'xt-peer-id', id: 'xt-peer-id' }, '\u2014');
+    var peerIdCopyBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2 xt-peer-copy-btn', id: 'xt-peer-id-copy', title: 'Copy your peer ID',
+      onclick: function (e) {
+        e.preventDefault(); e.stopPropagation();
+        var id = SIM.network && SIM.network.identity ? SIM.network.identity.peerId : '';
+        if (!id) return;
+        copyWithFallback(id, function (ok) {
+          setPeerCardMessage(ok ? 'Peer ID copied.' : 'Clipboard unavailable.', !ok);
+        });
+      }
+    }, 'Copy ID');
+    var peerOwnAccountSel = h('select', {
+      class: 'xt-select xt-peer-account-sel', id: 'xt-peer-own-account', 'aria-label': 'Own receive address portfolio',
+      onchange: function () {
+        SIM.peerCard.selectedAccount = String(this.value || '');
+        SIM.peerCard.selectedAsset = '';
+        renderPeerOwnAddress();
+      }
+    });
+    var peerOwnAssetSel = h('select', {
+      class: 'xt-select xt-peer-asset-sel', id: 'xt-peer-own-asset', 'aria-label': 'Own receive address asset',
+      onchange: function () {
+        SIM.peerCard.selectedAsset = String(this.value || '');
+        renderPeerOwnAddress();
+      }
+    });
+    var peerOwnAddress = h('code', { class: 'xt-peer-address is-empty', id: 'xt-peer-own-address' }, 'Waiting for native wallet addresses\u2026');
+    var peerOwnCopyBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2 xt-peer-copy-btn', id: 'xt-peer-own-copy', title: 'Copy your receive address', disabled: true,
+      onclick: function (e) {
+        e.preventDefault(); e.stopPropagation();
+        var net = SIM.network;
+        var accounts = peerIdentityAddressAccounts(net && net.identity);
+        var acct = accounts[SIM.peerCard.selectedAccount] || accounts.exodus_0 || null;
+        var addr = acct && acct.addresses ? (acct.addresses[SIM.peerCard.selectedAsset] || '') : '';
+        if (!addr) return;
+        copyWithFallback(addr, function (ok) {
+          setPeerCardMessage(ok ? 'Your receive address was copied. Share it only with people you want to receive from.' : 'Clipboard unavailable.', !ok);
+        });
+      }
+    }, 'Copy Address');
+    var peerSyncPills = h('div', { class: 'xt-peer-sync-pills', id: 'xt-peer-sync-pills' }, '');
+    var peerSync = h('div', { class: 'xt-peer-sync', id: 'xt-peer-sync' }, '');
+    var peerRefreshBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2', id: 'xt-peer-refresh', title: 'Refresh private GitHub registry and local relay now',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); refreshPeerNetwork(); }
+    }, 'Refresh Now');
+    var peerCount = h('span', { class: 'xt-count', id: 'xt-peer-count' }, '0');
+    var peerPeersList = h('div', { class: 'xt-peer-list', id: 'xt-peer-list' }, '');
+    var peerMsg = h('p', { class: 'xt-hint xt-peer-msg', id: 'xt-peer-msg', hidden: true }, '');
+    var peerCard = h('section', { class: 'xt-card xt-tool-card xt-peer-card', id: 'xt-peer-card' },
+      h('div', { class: 'xt-card-head xt-peer-card-head' },
+        h('h3', { class: 'xt-section-title' }, h('span', null, 'Exodus Test People'), h('span', { class: 'xt-badge-soft' }, 'private registry')),
+        peerSyncPills
+      ),
+      h('p', { class: 'xt-card-desc' }, 'Send fake money to another Exodus Test user inside the native Send flow by pasting their receive address into the Send address field. The native Send screen stays address-only and never shows display names or custom hints; matching addresses still deliver the transfer and notifications for you.'),
+      h('div', { class: 'xt-peer-own' },
+        h('div', { class: 'xt-peer-own-head' },
+          peerOwnAvatar,
+          h('div', { class: 'xt-peer-own-fields' },
+            h('label', { class: 'xt-mini-label', for: 'xt-peer-name' }, 'Your display name'),
+            h('div', { class: 'xt-peer-name-row' }, peerNameInput, peerNameSaveBtn),
+            h('div', { class: 'xt-peer-id-row' },
+              h('span', { class: 'xt-mini-label' }, 'Peer ID'),
+              peerIdText,
+              peerIdCopyBtn
+            )
+          )
+        ),
+        h('div', { class: 'xt-peer-own-addr' },
+          h('label', { class: 'xt-mini-label', for: 'xt-peer-own-account' }, 'Your receive addresses by portfolio (raw + hash published privately)'),
+          h('div', { class: 'xt-peer-addr-row' }, peerOwnAccountSel, peerOwnAssetSel, peerOwnAddress, peerOwnCopyBtn)
+        ),
+        h('div', { class: 'xt-peer-sync-row' },
+          peerSync,
+          peerRefreshBtn
+        )
+      ),
+      h('p', { class: 'xt-peer-privacy' },
+        'Privacy: raw receive addresses and their one-way SHA-256 hashes are published only to your private GitHub registry and local relay, grouped by native portfolio (exodus_0, exodus_1, \u2026). Private keys, seed phrase, password, and fusion profile data are never uploaded.'
+      ),
+      h('div', { class: 'xt-peer-people-head' },
+        h('span', { class: 'xt-peer-people-title' }, 'Tracked Exodus Test users'),
+        peerCount
+      ),
+      peerPeersList,
+      peerMsg
+    );
+
     var toolsPane = h('div', { class: 'xt-pane', id: 'xt-pane-tools', hidden: true },
       h('div', { class: 'xt-tools-grid' },
+        peerCard,
         h('section', { class: 'xt-card xt-tool-card xt-age-card', id: 'xt-age-card' },
           h('div', { class: 'xt-card-head' },
             h('h3', { class: 'xt-section-title' }, h('span', null, 'Wallet Age & History'), h('span', { class: 'xt-badge-soft' }, 'chart from zero'))
@@ -3674,6 +4764,10 @@
       priceAssetSel: priceAssetSel, priceOverridePrice: priceOverridePrice, priceOverrideChange: priceOverrideChange,
       priceApplyBtn: priceApplyBtn, priceClearBtn: priceClearBtn, priceLive: priceLive, priceOverridesList: priceOverridesList, priceMsg: priceMsg,
       notifyBtns: notifyBtns,
+      peerCard: peerCard, peerOwnAvatar: peerOwnAvatar, peerNameInput: peerNameInput, peerNameSaveBtn: peerNameSaveBtn,
+      peerIdText: peerIdText, peerIdCopyBtn: peerIdCopyBtn, peerOwnAccountSel: peerOwnAccountSel, peerOwnAssetSel: peerOwnAssetSel, peerOwnAddress: peerOwnAddress,
+      peerOwnCopyBtn: peerOwnCopyBtn, peerSyncPills: peerSyncPills, peerSync: peerSync, peerRefreshBtn: peerRefreshBtn,
+      peerCount: peerCount, peerPeersList: peerPeersList, peerMsg: peerMsg,
       swapFromSel: swapFromSel, swapToSel: swapToSel, swapFromDot: swapFromDot, swapToDot: swapToDot,
       swapFromBal: swapFromBal, swapToBal: swapToBal, swapFromInput: swapFromInput, swapFromUnit: swapFromUnit,
       swapToAmt: swapToAmt, swapToUnit: swapToUnit, swapToUsd: swapToUsd, swapRate: swapRate,
@@ -4562,7 +5656,7 @@
     SIM.cash.applying = true;
     var balances = {};
     balances[target] = next;
-    simAction('setBalances', { balances: balances }).then(function (res) {
+    simAction('setBalances', { balances: balances, walletAccount: activeWalletAccountId() }).then(function (res) {
       SIM.cash.applying = false;
       if (!res || !res.ok) {
         console.warn('[Exodus Test] quick-add failed:', (res && res.error) || 'Could not update the simulated balance.');
@@ -4967,7 +6061,10 @@
 
   function scheduledBuysList() {
     if (!SIM.state || !Array.isArray(SIM.state.scheduledBuys)) return [];
-    return SIM.state.scheduledBuys.slice().sort(function (a, b) {
+    var acct = activeWalletAccountId();
+    return SIM.state.scheduledBuys.filter(function (b) {
+      return b && normalizeWalletAccountName(b.walletAccount) === acct;
+    }).sort(function (a, b) {
       return new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime();
     });
   }
@@ -5099,9 +6196,10 @@
     SIM.buyBusy = true;
     setBuyMessage('', false);
     updateBuyPreview();
+    var buyAccount = activeWalletAccountId();
     var payload = delayed
-      ? { assetName: q.assetName, usd: q.usd, units: q.units, price: q.price, delayMs: delayMs }
-      : { assetName: q.assetName, usd: q.usd, units: q.units, note: 'Bought for ' + fmtUsd(q.usd) };
+      ? { assetName: q.assetName, usd: q.usd, units: q.units, price: q.price, delayMs: delayMs, walletAccount: buyAccount }
+      : { assetName: q.assetName, usd: q.usd, units: q.units, note: 'Bought for ' + fmtUsd(q.usd), walletAccount: buyAccount };
     simAction(delayed ? 'scheduleBuy' : 'buyAsset', payload).then(function (res) {
       SIM.buyBusy = false;
       if (!res || !res.ok) {
@@ -5203,7 +6301,7 @@
     var savedMs = new Date(savedIso).getTime();
     var chosenIso = ageChosenIso();
     var chosenMs = chosenIso ? new Date(chosenIso).getTime() : savedMs;
-    var txs = allTransactions().filter(function (t) { return t && t.status !== 'pending'; });
+    var txs = allTransactions('*').filter(function (t) { return t && t.status !== 'pending'; });
     var oldest = Infinity;
     var newest = -Infinity;
     var buys = 0;
@@ -5219,7 +6317,9 @@
       if (t.kind === 'swap') swaps++;
       else if (t.kind === 'buy') buys++;
     });
-    (st.stakingEvents || []).forEach(function (ev) { if (ev) scan(ev.date); });
+    allWalletAccountIds(currentStoreState()).forEach(function (id) {
+      (accountLedger(st, id).stakingEvents || []).forEach(function (ev) { if (ev) scan(ev.date); });
+    });
     var bits = [];
     if (Number.isFinite(savedMs)) bits.push('Wallet age: ' + formatAgeSpan(Date.now() - savedMs));
     if (chosenIso && Number.isFinite(chosenMs) && Math.abs(chosenMs - savedMs) > 12 * 3600 * 1000) {
@@ -5237,7 +6337,7 @@
     }
     if (buys) bits.push(buys + ' buy' + (buys === 1 ? '' : 's'));
     if (swaps) bits.push(swaps + ' swap' + (swaps === 1 ? '' : 's'));
-    var total = portfolioTotalUsd();
+    var total = portfolioTotalUsdAll();
     if (total > 0) bits.push('Holdings: ' + fmtUsd(total));
     els.ageSummary.textContent = bits.join(' \u00b7 ');
   }
@@ -5297,13 +6397,20 @@
   function collectAgeAssetMaps() {
     var tickers = {};
     var prices = {};
-    var names = portfolioAssetNames();
+    var names = [];
     var st = SIM.state || {};
-    Object.keys(st.holdings || {}).forEach(function (n) {
-      if (n !== CASH_NAME && num(st.holdings[n], 0) > 0 && names.indexOf(n) === -1) names.push(n);
-    });
-    Object.keys(st.staking || {}).forEach(function (n) {
-      if (st.staking[n] && num(st.staking[n].staked, 0) > 0 && names.indexOf(n) === -1) names.push(n);
+    var addName = function (n) {
+      if (!n || n === CASH_NAME || names.indexOf(n) !== -1) return;
+      names.push(n);
+    };
+    allWalletAccountIds(currentStoreState()).forEach(function (id) {
+      var ledger = accountLedger(st, id);
+      Object.keys(ledger.holdings || {}).forEach(function (n) {
+        if (num(ledger.holdings[n], 0) > 0) addName(n);
+      });
+      Object.keys(ledger.staking || {}).forEach(function (n) {
+        if (ledger.staking[n] && num(ledger.staking[n].staked, 0) > 0) addName(n);
+      });
     });
     names.forEach(function (name) {
       var tick = tickerForRawAsset(name) || assetTicker(name) || '';
@@ -5358,7 +6465,8 @@
       count: count,
       replace: replace,
       assetTickers: maps.tickers,
-      assetPrices: maps.prices
+      assetPrices: maps.prices,
+      walletAccount: activeWalletAccountId()
     }).then(function (res) {
       SIM.age.busy = false;
       if (!res || !res.ok) {
@@ -5844,7 +6952,8 @@
       swapUsd: Math.round(q.usd * 100) / 100,
       fromLabel: q.fromLabel,
       toLabel: q.toLabel,
-      note: 'Swapped ' + amountToString(q.fromAmount) + ' ' + q.fromTicker + ' \u2192 ' + amountToString(q.toAmount) + ' ' + q.toTicker
+      note: 'Swapped ' + amountToString(q.fromAmount) + ' ' + q.fromTicker + ' \u2192 ' + amountToString(q.toAmount) + ' ' + q.toTicker,
+      walletAccount: activeWalletAccountId()
     };
     simAction('swapAssets', payload).then(function (res) {
       SIM.swapBusy = false;
@@ -5968,7 +7077,7 @@
     SIM.stakeBusy = true;
     setStakeMessage('', false);
     updateStakeForm();
-    simAction('stake', { assetName: q.assetName, amount: q.amount, apy: q.apy }).then(function (res) {
+    simAction('stake', { assetName: q.assetName, amount: q.amount, apy: q.apy, walletAccount: activeWalletAccountId() }).then(function (res) {
       SIM.stakeBusy = false;
       if (!res || !res.ok) {
         updateStakeForm();
@@ -5998,7 +7107,7 @@
     var els = SIM.addEls;
     if (!els || !els.stakePosList) return;
     var now = Date.now();
-    var staking = SIM.state && SIM.state.staking ? SIM.state.staking : {};
+    var staking = SIM.state ? simLedgerFor(activeWalletAccountId()).staking : {};
     var rows = $$('[data-stake-asset]', els.stakePosList);
     var totalUsd = 0;
     var anyPrice = false;
@@ -6109,7 +7218,7 @@
     setStakeMessage('', false);
     refreshStakingLive();
     var ticker = rawAssetTicker(asset);
-    simAction('claimRewards', { assetName: asset }).then(function (res) {
+    simAction('claimRewards', { assetName: asset, walletAccount: activeWalletAccountId() }).then(function (res) {
       SIM.stakeBusy = false;
       if (!res || !res.ok) {
         setStakeMessage((res && res.error) || 'Could not claim staking rewards.', true);
@@ -6135,7 +7244,7 @@
     setStakeMessage('', false);
     refreshStakingLive();
     var ticker = rawAssetTicker(asset);
-    simAction('unstake', { assetName: asset }).then(function (res) {
+    simAction('unstake', { assetName: asset, walletAccount: activeWalletAccountId() }).then(function (res) {
       SIM.stakeBusy = false;
       if (!res || !res.ok) {
         setStakeMessage((res && res.error) || 'Could not unstake that position.', true);
@@ -6506,6 +7615,7 @@
     renderNotifySettings();
     renderAgeCard();
     renderScheduledBuys();
+    renderPeerCard();
     var disabled = pending.length === 0;
     els.toolsConfirmAll.disabled = disabled;
     els.ovConfirmAll.disabled = disabled;
@@ -6525,6 +7635,11 @@
       transactions: SIM.state.transactions || [],
       scheduledBuys: SIM.state.scheduledBuys || []
     };
+    // Extra native portfolios keep their ledgers in state.accounts; include
+    // them so backups round-trip every portfolio (exodus_0 stays top-level).
+    if (SIM.state.accounts && typeof SIM.state.accounts === 'object' && Object.keys(SIM.state.accounts).length) {
+      payload.accounts = SIM.state.accounts;
+    }
     try {
       var text = JSON.stringify(payload, null, 2);
       var blob = new Blob([text], { type: 'application/json' });
@@ -6538,8 +7653,11 @@
       setTimeout(function () {
         try { if (a.parentNode) a.parentNode.removeChild(a); URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
       }, 1200);
-      var stakeCount = stakingPositionCount();
+      var stakeCount = 0;
+      allWalletAccountIds(currentStoreState()).forEach(function (id) { stakeCount += stakingPositionCount(id); });
+      var portfolioCount = 1 + (payload.accounts ? Object.keys(payload.accounts).length : 0);
       setToolsMessage('Backup exported: ' + Object.keys(payload.holdings).length + ' holdings, ' + payload.transactions.length + ' transactions' +
+        (portfolioCount > 1 ? ', ' + portfolioCount + ' portfolios' : '') +
         (stakeCount ? ', ' + stakeCount + ' staking position' + (stakeCount === 1 ? '' : 's') : '') +
         (payload.scheduledBuys.length ? ', ' + payload.scheduledBuys.length + ' scheduled buy' + (payload.scheduledBuys.length === 1 ? '' : 's') : '') + '.', false);
     } catch (e) {
@@ -6614,7 +7732,7 @@
 
   function copyStateJson() {
     if (!SIM.state) return;
-    var text = JSON.stringify({
+    var snapshot = {
       version: 2,
       walletCreatedAt: SIM.state.walletCreatedAt || SIM.state.createdAt || new Date().toISOString(),
       holdings: SIM.state.holdings || {},
@@ -6622,7 +7740,11 @@
       stakingEvents: SIM.state.stakingEvents || [],
       transactions: SIM.state.transactions || [],
       scheduledBuys: SIM.state.scheduledBuys || []
-    }, null, 2);
+    };
+    if (SIM.state.accounts && typeof SIM.state.accounts === 'object' && Object.keys(SIM.state.accounts).length) {
+      snapshot.accounts = SIM.state.accounts;
+    }
+    var text = JSON.stringify(snapshot, null, 2);
     var ok = function () {
       setToolsMessage('Simulation JSON copied to clipboard.', false);
     };
@@ -6646,7 +7768,9 @@
 
   function confirmAllPending() {
     var els = SIM.addEls;
-    var pending = pendingTransactions();
+    // The main process confirms pending incoming transfers across every
+    // portfolio, so use the all-portfolio list for the pre/post checks.
+    var pending = pendingTransactions('*');
     if (!pending.length) {
       if (els) setToolsMessage('No pending transfers to confirm right now.', false);
       return;
@@ -6657,7 +7781,7 @@
     }
     simAction('confirmAllPending', {}).then(function (res) {
       if (els) {
-        var stillPending = pendingTransactions().length > 0;
+        var stillPending = pendingTransactions('*').length > 0;
         if (els.ovConfirmAll) els.ovConfirmAll.disabled = !stillPending;
         if (els.toolsConfirmAll) els.toolsConfirmAll.disabled = !stillPending;
       }
@@ -6746,12 +7870,26 @@
   function performZeroBalances() {
     var els = SIM.addEls;
     if (!els || !SIM.state) return;
-    var balances = {};
-    balances[CASH_NAME] = 0;
-    RAW_ASSETS.forEach(function (a) { balances[a.name] = 0; });
-    Object.keys(SIM.state.holdings || {}).forEach(function (name) { balances[name] = 0; });
+    // Zero every portfolio's holdings and staking positions, not just the
+    // active one. Each portfolio has its own simulated ledger.
+    var ids = allWalletAccountIds(currentStoreState());
     els.zeroBalBtn.disabled = true;
-    simAction('setBalances', { balances: balances, clearStaking: true }).then(function (res) {
+    var runNext = function (index) {
+      if (index >= ids.length) return Promise.resolve({ ok: true });
+      var acct = ids[index];
+      var ledger = accountLedger(SIM.state, acct);
+      var balances = {};
+      balances[CASH_NAME] = 0;
+      RAW_ASSETS.forEach(function (a) { balances[a.name] = 0; });
+      Object.keys(ledger.holdings || {}).forEach(function (name) { balances[name] = 0; });
+      return simAction('setBalances', { balances: balances, clearStaking: true, walletAccount: acct }).then(function (res) {
+        if (!res || !res.ok) return res || { ok: false, error: 'Could not zero balances.' };
+        return runNext(index + 1);
+      }, function (err) {
+        return { ok: false, error: String(err && err.message ? err.message : err) };
+      });
+    };
+    runNext(0).then(function (res) {
       if (els.zeroBalBtn) els.zeroBalBtn.disabled = false;
       if (!res || !res.ok) {
         setToolsMessage((res && res.error) || 'Could not zero balances.', true);
@@ -6768,7 +7906,7 @@
       updateStakeForm();
       renderStakingPositions();
       refreshStakingLive();
-      setToolsMessage('All simulated balances and staking positions are now zero. Transactions were kept.', false);
+      setToolsMessage('All simulated balances and staking positions are now zero in every portfolio. Transactions were kept.', false);
     });
   }
 
@@ -7403,7 +8541,8 @@
       if (!(toAmt > 0) && fp > 0 && tp > 0) toAmt = nativeSwapRound((fromAmt * fp) / tp);
       if (!(toAmt > 0)) throw new Error('Could not calculate a swap quote.');
       toAmt = nativeSwapRound(toAmt);
-      var avail = holdingOf(fa.name);
+      var swapAccount = activeWalletAccountId();
+      var avail = holdingOf(fa.name, swapAccount);
       if (fromAmt > avail + 1e-9) {
         throw new Error('Not enough ' + rawAssetTicker(fa.name) + ' balance.');
       }
@@ -7419,6 +8558,7 @@
           swapUsd: Math.round(fromAmt * (fp || 0) * 100) / 100,
           fromLabel: rawAssetLabel(fa.name),
           toLabel: rawAssetLabel(ta.name),
+          walletAccount: swapAccount,
           note: 'Swapped ' + amountToString(fromAmt) + ' ' + rawAssetTicker(fa.name) +
             ' \u2192 ' + amountToString(toAmt) + ' ' + rawAssetTicker(ta.name)
         });
@@ -7433,7 +8573,7 @@
       try {
         if (SIM.notify.sound !== false) playSimSound('receive');
         if (SIM.notify.toast !== false) {
-          notifyIncoming('Swapped', { assetName: ta.name, amount: toAmt });
+          notifyIncoming('Swapped', { assetName: ta.name, amount: toAmt, walletAccount: swapAccount });
         }
       } catch (e3) { /* ignore notification errors */ }
       try { ns.store.set(ns.atoms.quoteAtom, undefined); } catch (e4) { /* ignore */ }
@@ -7802,7 +8942,6 @@
     if (!SIM.state || !Array.isArray(SIM.state.transactions)) return out;
     var st = nf.store.getState();
     var all = (nf.S && nf.S.assets && nf.S.assets.all(st)) || {};
-    var account = nativeFiatActiveAccount(nf);
     var txs = SIM.state.transactions.slice().sort(function (a, b) {
       var ta = new Date(a && a.date ? a.date : 0).getTime() || 0;
       var tb = new Date(b && b.date ? b.date : 0).getTime() || 0;
@@ -7810,6 +8949,7 @@
     });
     txs.forEach(function (tx) {
       if (!tx || !tx.id) return;
+      var account = normalizeWalletAccountName(tx.walletAccount);
       var isBuy = tx.kind === 'buy';
       var isSell = tx.kind === 'sell';
       if (!isBuy && !isSell) return;
@@ -7966,6 +9106,7 @@
       nf.pendingOrders[orderId] = {
         orderId: orderId,
         type: type,
+        walletAccount: normalizeWalletAccountName(nativeFiatActiveAccount(nf)),
         cryptoName: cryptoName,
         ticker: info.ticker,
         fiatCode: fiatCode,
@@ -8491,6 +9632,7 @@
       try {
         var note = (order.type === 'buy' ? 'Bought ' : 'Sold ') +
           amountToString(order.cryptoUnits) + ' ' + order.ticker + ' via MoonPay';
+        var orderAccount = normalizeWalletAccountName(order.walletAccount);
         var payload = {
           assetName: order.cryptoName,
           units: order.cryptoUnits,
@@ -8502,6 +9644,7 @@
           fiatAmount: order.fiatUsd,
           price: order.priceUsd,
           fee: order.feeUsd,
+          walletAccount: orderAccount,
           note: note
         };
         res = await simAction(order.type === 'buy' ? 'buyAsset' : 'sellAsset', payload);
@@ -8521,7 +9664,8 @@
         if (SIM.notify.toast !== false) {
           notifyIncoming(order.type === 'buy' ? 'Bought' : 'Sold', {
             assetName: order.cryptoName,
-            amount: order.cryptoUnits
+            amount: order.cryptoUnits,
+            walletAccount: orderAccount
           });
         }
       } catch (eN) { /* ignore notification errors */ }
@@ -8717,6 +9861,7 @@
       direction: 'in',
       amount: src.amount,
       date: new Date().toISOString(),
+      walletAccount: activeWalletAccountId(),
       note: 'Quick Receive'
     };
     simAction('addTx', payload).then(function (res) {
@@ -8769,6 +9914,7 @@
       direction: 'out',
       amount: src.amount,
       date: new Date().toISOString(),
+      walletAccount: activeWalletAccountId(),
       note: 'Quick Send'
     };
     simAction('addTx', payload).then(function (res) {
@@ -9320,13 +10466,16 @@
     if (editingId) {
       SIM.state.transactions.forEach(function (t) { if (t.id === editingId) orig = t; });
     }
+    // New Studio transactions belong to the active native portfolio; edits
+    // stay in the portfolio of the transaction being changed.
+    var txAccount = orig ? normalizeWalletAccountName(orig.walletAccount) : activeWalletAccountId();
     var becomesOut = direction === 'out' && (!orig || orig.direction !== 'out' || orig.assetName !== assetName);
-    if (!editingId && direction === 'out' && amount > holdingOf(assetName) + 1e-9) {
-      setFormError('Insufficient simulated balance: available ' + amountToString(holdingOf(assetName)) + ' ' + tickerForRawAsset(assetName) + '.');
+    if (!editingId && direction === 'out' && amount > holdingOf(assetName, txAccount) + 1e-9) {
+      setFormError('Insufficient simulated balance: available ' + amountToString(holdingOf(assetName, txAccount)) + ' ' + tickerForRawAsset(assetName) + '.');
       return;
     }
-    if (editingId && becomesOut && !(orig && orig.status === 'pending') && amount > holdingOf(assetName) + 1e-9) {
-      setFormError('Insufficient simulated balance: available ' + amountToString(holdingOf(assetName)) + ' ' + tickerForRawAsset(assetName) + '.');
+    if (editingId && becomesOut && !(orig && orig.status === 'pending') && amount > holdingOf(assetName, txAccount) + 1e-9) {
+      setFormError('Insufficient simulated balance: available ' + amountToString(holdingOf(assetName, txAccount)) + ' ' + tickerForRawAsset(assetName) + '.');
       return;
     }
     var payload = {
@@ -9337,7 +10486,8 @@
       txId: els.txidInput.value.trim(),
       from: els.fromInput.value.trim(),
       to: els.toInput.value.trim(),
-      note: els.noteInput.value.trim()
+      note: els.noteInput.value.trim(),
+      walletAccount: txAccount
     };
     if (editingId) payload.id = editingId;
 
@@ -9442,7 +10592,8 @@
     setBalanceMessage('Saving\u2026', false);
     var quick = SIM.add.pendingQuick;
     SIM.add.pendingQuick = null;
-    simAction('setBalances', { balances: balances }).then(function (res) {
+    var balanceAccount = activeWalletAccountId();
+    simAction('setBalances', { balances: balances, walletAccount: balanceAccount }).then(function (res) {
       SIM.cash.applying = false;
       if (!els.applyBtn) return;
       els.applyBtn.disabled = false;
@@ -9612,7 +10763,8 @@
   // shows the identical dialog.
   function showNativeSentDialog(amount, assetName) {
     var ticker = nativeSentTicker(assetName);
-    var text = 'You sent ' + formatNativeSentAmount(amount) + (ticker ? ' ' + ticker : '') + '.';
+    var base = 'You sent ' + formatNativeSentAmount(amount) + (ticker ? ' ' + ticker : '');
+    var text = base + '.';
     try {
       var wr = globalThis.__exodusWebpackRequire || window.__exodusWebpackRequire;
       if (wr && typeof wr(20).default === 'function') {
@@ -9637,6 +10789,38 @@
     try {
       window.dispatchEvent(new window.CustomEvent('exmo-close', { detail: { success: false } }));
     } catch (e) { /* ignore */ }
+  }
+
+  // Dismiss the native confirm overlay (`confirmSending`) before switching the
+  // modal to the native `send-tx` sending screen. Calling the React class
+  // instance's own cancel handler keeps the overlay removal identical to the
+  // native Back button; otherwise `.confirm-tx` stays layered underneath
+  // `.send-tx` and the two screens overlap.
+  function hideNativeSendConfirm(wrap) {
+    var root = wrap || document.querySelector('.new-send-modal__wrapper');
+    if (!root) return false;
+    var confirmEl = root.querySelector('.confirm-tx');
+    if (!confirmEl) return false;
+    try {
+      var keys = Object.keys(confirmEl);
+      var key = keys.find(function (k) {
+        return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
+      });
+      var fiber = key ? confirmEl[key] : null;
+      for (var depth = 0; fiber && depth < 80; depth++, fiber = fiber.return) {
+        var stateNode = fiber.stateNode;
+        if (stateNode && typeof stateNode.setState === 'function' && stateNode.state &&
+            Object.prototype.hasOwnProperty.call(stateNode.state, 'confirmSending')) {
+          if (typeof stateNode.handleClickSendConfirmCancel === 'function') {
+            stateNode.handleClickSendConfirmCancel();
+          } else {
+            stateNode.setState({ confirmSending: false });
+          }
+          return true;
+        }
+      }
+    } catch (e) { /* fall through */ }
+    return false;
   }
 
   function nativeSendConfirmClick(e) {
@@ -9664,24 +10848,59 @@
       return true;
     }
     SIM.nativeSendPending = true;
+    try {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+    } catch (e) { /* ignore */ }
+    // Native Send always spends from the currently active native portfolio.
+    var sendAccount = activeWalletAccountId();
     var payload = {
       assetName: data.assetName,
       direction: 'out',
       amount: data.amount,
-      date: new Date().toISOString(),
+      walletAccount: sendAccount,
       note: data.note || 'Simulated send'
     };
     if (data.address) payload.to = data.address;
-    simAction('addTx', payload).then(function (res) {
+    // Show the real native "Sending <amount> <ticker> to <address>" screen
+    // while the simulated transaction is being sent: dismiss the native
+    // confirm overlay first, then TX_SEND_INIT switches the modal to its
+    // sending screen for ~2 seconds before the native Sent! dialog.
+    function dispatchTxSend(type) {
+      try {
+        if (window.store && typeof window.store.dispatch === 'function') {
+          window.store.dispatch({ type: type });
+        }
+      } catch (e) { /* ignore */ }
+    }
+    function failNativeSend(message) {
       SIM.nativeSendPending = false;
-      if (!res || !res.ok) {
-        console.warn('[Exodus Test] simulated send failed:', (res && res.error) || 'Could not simulate the send.');
-        return;
-      }
-      playSimSound('send');
-      closeNativeSendModal(wrap);
-      showNativeSentDialog(data.amount, data.assetName);
-    });
+      dispatchTxSend('TX_SEND_ACK');
+      try {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+      } catch (e) { /* ignore */ }
+      console.warn('[Exodus Test] simulated send failed:', message || 'Could not simulate the send.');
+    }
+    hideNativeSendConfirm(wrap);
+    dispatchTxSend('TX_SEND_INIT');
+    var SEND_SCREEN_MS = 2000;
+    setTimeout(function () {
+      payload.date = new Date().toISOString();
+      simAction('addTx', payload).then(function (res) {
+        if (!res || !res.ok) {
+          failNativeSend((res && res.error) || 'Could not simulate the send.');
+          return;
+        }
+        SIM.nativeSendPending = false;
+        playSimSound('send');
+        dispatchTxSend('TX_SEND_ACK');
+        closeNativeSendModal(wrap);
+        showNativeSentDialog(data.amount, data.assetName);
+      }, function (err) {
+        failNativeSend(err && err.message ? err.message : 'Could not simulate the send.');
+      });
+    }, SEND_SCREEN_MS);
     return true;
   }
 
@@ -9700,6 +10919,24 @@
   // Chains whose native fee estimator ignores feeData, so the live multiplier
   // has to be applied to the result instead.
   var FEE_POST_SCALE = { cardano: true, sui: true, ton: true };
+
+  // Some bundled fee monitors report legacy / testnet-inflated baselines
+  // (e.g. 75 gwei ETH, 20 gwei BSC, 68 sat/vB BTC, 13.6 TRX token energy).
+  // Normalize those baselines once so the live random walk moves around a
+  // realistic current fee instead of an inflated one.
+  var FEE_EVM_BASELINE = {
+    ethereum: 0.06,
+    bsc: 0.015,
+    ethereumarbone: 0.2,
+    rootstock: 0.25
+  };
+  var FEE_UTXO_BASELINE = {
+    bitcoin: 0.08,
+    bitcoinregtest: 0.08,
+    bitcointestnet: 0.08
+  };
+  var FEE_EVM_FIELDS = ['gasPrice', 'baseFeePerGas', 'tipGasPrice', 'max', 'min', 'origin'];
+  var FEE_UTXO_FIELDS = ['feePerKB', 'fastestFee', 'halfHourFee', 'hourFee', 'nextBlockMinimumFee', 'origin'];
 
   function withTimeout(promise, ms, fallback) {
     return new Promise(function (resolve) {
@@ -9764,6 +11001,29 @@
     return original;
   }
 
+  function normalizeFeeEntry(name, entry) {
+    if (!entry || typeof entry !== 'object') return entry;
+    var key = String(name || '').toLowerCase();
+    var evmFactor = FEE_EVM_BASELINE[key];
+    var utxoFactor = FEE_UTXO_BASELINE[key];
+    if (!evmFactor && !utxoFactor && key !== 'tronmainnet') return entry;
+    var out = Object.assign({}, entry);
+    if (evmFactor) {
+      FEE_EVM_FIELDS.forEach(function (k) {
+        if (out[k] !== undefined && out[k] !== null) out[k] = scaleFeeValue(out[k], evmFactor);
+      });
+    }
+    if (utxoFactor) {
+      FEE_UTXO_FIELDS.forEach(function (k) {
+        if (out[k] !== undefined && out[k] !== null) out[k] = scaleFeeValue(out[k], utxoFactor);
+      });
+    }
+    if (key === 'tronmainnet' && out.energyPrice !== undefined && out.energyPrice !== null) {
+      out.energyPrice = scaleFeeValue(out.energyPrice, 0.1);
+    }
+    return out;
+  }
+
   function buildLiveFeeEntry(raw, mult) {
     if (!raw || typeof raw !== 'object') return raw;
     var out = Object.assign({}, raw);
@@ -9813,8 +11073,9 @@
       if (!(name in base)) {
         var entry = st.feeData[name];
         if (!entry || typeof entry !== 'object') return;
-        // Shallow copy keeps NumberUnit instances intact.
-        base[name] = Object.assign({}, entry);
+        // Shallow copy keeps NumberUnit instances intact; the baseline table
+        // only scales the known inflated chains.
+        base[name] = normalizeFeeEntry(name, entry);
         if (!(name in SIM.fees.mult)) SIM.fees.mult[name] = 1;
       }
     });
@@ -9889,10 +11150,39 @@
         }
       }
       if (currency && typeof currency.parse === 'function' && currency.defaultUnit) {
-        return currency.parse('0.0001 ' + currency.defaultUnit.unitName);
+        return currency.parse('0.000001 ' + currency.defaultUnit.unitName);
       }
     } catch (e) { /* ignore */ }
     try { return currency ? currency.ZERO : null; } catch (e2) { return null; }
+  }
+
+  async function resolveCombinedFeeAsset(H, combined) {
+    var list = Array.isArray(combined.combinedAssets) ? combined.combinedAssets.filter(Boolean) : [];
+    if (!list.length && Array.isArray(combined.combinedAssetNames)) {
+      for (var i = 0; i < combined.combinedAssetNames.length; i++) {
+        try {
+          var fetched = await withTimeout(H.assets.getAsset(combined.combinedAssetNames[i]), 1500, null);
+          if (fetched) list.push(fetched);
+        } catch (e) { /* try next */ }
+      }
+    }
+    var real = [];
+    for (var j = 0; j < list.length; j++) {
+      var a = list[j];
+      if (!a || a.isCombined || a.assetType === 'MULTI_NETWORK_ASSET') continue;
+      var b = a.baseAsset || a;
+      if (b && b.api && typeof b.api.getFee === 'function') real.push(a);
+    }
+    if (!real.length) return null;
+    // Prefer the canonical Ethereum mainnet variant when present, else the
+    // first candidate with a real fee estimator (e.g. WBTC -> wbtc on Ethereum).
+    for (var k = 0; k < real.length; k++) {
+      if (real[k].name === 'ethereum') return real[k];
+    }
+    for (var m = 0; m < real.length; m++) {
+      if (real[m].baseAsset && real[m].baseAsset.name === 'ethereum') return real[m];
+    }
+    return real[0];
   }
 
   async function bridgeGetFees(params) {
@@ -9905,16 +11195,47 @@
     var walletAccount = input.walletAccount || 'exodus_0';
     var asset = await withTimeout(H.assets.getAsset(assetName), 2500, null);
     if (!asset) throw new Error('Unknown asset: ' + String(assetName));
+    // Combined multi-network assets have no api.getFee of their own; resolve
+    // them to a real underlying network asset so fees stay live and unit-correct.
+    if (asset.isCombined || asset.assetType === 'MULTI_NETWORK_ASSET' ||
+        (!asset.api && (!asset.baseAsset || !asset.baseAsset.api))) {
+      var resolvedAsset = await resolveCombinedFeeAsset(H, asset);
+      if (resolvedAsset) asset = resolvedAsset;
+    }
     var base = asset.baseAsset || asset;
     var feeAsset = asset.feeAsset || base;
+    var feeKey = base.name || asset.name;
     var st = window.store.getState();
-    var fd = null;
-    try { fd = wr(220).default(st)(base.name); } catch (e) { fd = null; }
-    if (!fd) {
-      try { fd = wr(5458).createPerAssetFeeData(base); } catch (e2) { fd = null; }
+    var rawFd = null;
+    var rawFdFromStore = false;
+    try {
+      rawFd = wr(220).default(st)(feeKey);
+      rawFdFromStore = !!(rawFd && typeof rawFd === 'object');
+    } catch (e) { rawFd = null; rawFdFromStore = false; }
+    if (!rawFdFromStore) {
+      try { rawFd = wr(5458).createPerAssetFeeData(base); } catch (e2) { rawFd = null; }
     }
-    var mult = num(cfg.mult[base.name], 1);
-    var postScale = !fd || !!FEE_POST_SCALE[base.name];
+    if (!cfg.base) cfg.base = {};
+    if (!cfg.mult) cfg.mult = {};
+    // Capture the normalized baseline before the first live tick; this also
+    // normalizes the createPerAssetFeeData fallback and keeps inflated legacy
+    // values from slipping back in if a native monitor rewrites state.feeData.
+    if (rawFd && typeof rawFd === 'object' && Object.keys(rawFd).length && !(feeKey in cfg.base)) {
+      cfg.base[feeKey] = normalizeFeeEntry(feeKey, rawFd);
+    }
+    if (!(feeKey in cfg.mult)) cfg.mult[feeKey] = 1;
+    var mult = num(cfg.mult[feeKey], 1);
+    var fd = null;
+    var fdLive = false;
+    if (cfg.base[feeKey]) {
+      // Always rebuild from our normalized baseline with the current live
+      // multiplier; state.feeData may still hold the raw pre-tick values.
+      fd = buildLiveFeeEntry(cfg.base[feeKey], mult);
+      fdLive = true;
+    } else if (rawFd && typeof rawFd === 'object') {
+      fd = rawFdFromStore ? rawFd : normalizeFeeEntry(feeKey, rawFd);
+    }
+    var postScale = !fd || !fdLive || !!FEE_POST_SCALE[feeKey];
 
     if (!fd || !base.api || typeof base.api.getFee !== 'function') {
       var fbFees = { fee: pickFeeDataFallback(asset, base, feeAsset, fd) };
@@ -10165,9 +11486,15 @@
     if (SIM.add.kbTargetMenuOpen) positionKbTargetMenu();
   });
 
-  window.addEventListener('focus', requestPriceRefresh);
+  window.addEventListener('focus', function () {
+    requestPriceRefresh();
+    try { ensureIdentityExtraction(); } catch (e) { /* ignore */ }
+  });
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) requestPriceRefresh();
+    if (!document.hidden) {
+      requestPriceRefresh();
+      try { ensureIdentityExtraction(); } catch (e) { /* ignore */ }
+    }
   });
 
   window.addEventListener('exodus-test:refresh', function () { requestPriceRefresh(); });
@@ -10261,6 +11588,44 @@
       SIM.history = payload.history;
       if (SIM.ready) applyAll(false);
     });
+    ipc.on('sim:v2:network', function (_event, payload) {
+      if (!payload || !payload.network) return;
+      applyNetwork(payload.network);
+    });
+    ipc.on('sim:v2:update', function (_event, payload) {
+      if (!payload || typeof payload !== 'object') return;
+      var prev = SIM.update && SIM.update.state;
+      SIM.update = payload;
+      try { handleAutoUpdateStatus(payload, prev); } catch (e) { /* ignore */ }
+    });
+    ipc.on('sim:v2:peer', function (_event, payload) {
+      if (!payload) return;
+      if (payload.state) {
+        SIM.state = payload.state;
+        if (SIM.ready) {
+          applyAll(false);
+          if (SIM.add.open) renderAddDynamic();
+        }
+      }
+      if (payload.type === 'incoming') {
+        if (SIM.ready) {
+          try { processIncomingNotifications(); } catch (e) { /* ignore */ }
+        }
+        return;
+      }
+      if (payload.type === 'delivery-failed') {
+        var who = (payload.tx && payload.tx.to) || payload.peerAddress || 'the recipient';
+        var err = String(payload.error || 'Delivery failed');
+        var key = String(payload.txId || '') + '|' + err;
+        if (SIM.peerNotice.lastKey !== key || Date.now() - SIM.peerNotice.lastAt > 1500) {
+          SIM.peerNotice.lastKey = key;
+          SIM.peerNotice.lastAt = Date.now();
+          try {
+            showPeerNotice('Not delivered to ' + who, 'Saved locally, but the transfer could not be delivered: ' + err, true);
+          } catch (e2) { /* ignore notice errors */ }
+        }
+      }
+    });
   }
 
   var bootPromise = null;
@@ -10339,6 +11704,12 @@
         try { installNativeFiatBridge(); nativeFiatPublish(true); } catch (eFiat2) { /* retried on /fiat-onramp */ }
         refreshAssetCatalog(true);
         applyAll(true);
+        // Extract every native receive address for the private hashed registry
+        // once the native store/wallet provider is ready.
+        setTimeout(function () {
+          if (!SIM.ready) return;
+          try { extractIdentityAddresses(); } catch (e) { /* ignore */ }
+        }, 700);
         // The chart may mount a tick or two after the initial history dispatch.
         setTimeout(runDomWork, 60);
         setTimeout(runDomWork, 300);
@@ -10355,6 +11726,7 @@
         setTimeout(function () { if (SIM.ready) reconcile(); }, 1000);
         setTimeout(function () { if (SIM.ready) reconcile(); }, 2200);
         ipc.invoke('sim:v2:action', 'refresh', null).catch(function () { /* ignore */ });
+        try { if (SIM.update) handleAutoUpdateStatus(SIM.update, null); } catch (eU) { /* ignore */ }
         console.log('[Exodus Test] simulation layer hydrated before native render.');
         return true;
       } catch (err) {
@@ -10379,6 +11751,8 @@
           SIM.market = res.market || null;
           SIM.history = res.history || null;
           SIM.status = res.status || null;
+          SIM.network = res.network || null;
+          SIM.update = res.update || null;
           return true;
         }
       } catch (err) {

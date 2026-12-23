@@ -5807,3 +5807,284 @@ body.sim-eth-funded [class*="ErrorAlertBox_"] {
   .xt-tools-grid { gap: 10px; }
   .xt-tool-card { padding: 12px; }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Exodus Test People (private hashed registry)                              */
+/* ------------------------------------------------------------------------- */
+
+.xt-tool-card.xt-peer-card {
+  grid-column: 1 / -1;
+  padding: 12px 14px 13px;
+  background:
+    radial-gradient(760px 190px at 98% -30%, rgba(123, 92, 246, 0.14), rgba(123, 92, 246, 0) 70%),
+    var(--xt-panel);
+  border-color: #2a3140;
+}
+.xt-peer-card-head { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+.xt-peer-sync-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+.xt-peer-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid #2b3340;
+  background: #151b23;
+  color: #98a3b6;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.045em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.xt-peer-pill.is-ok { color: #8ce4be; border-color: rgba(49, 191, 138, 0.38); background: rgba(49, 191, 138, 0.11); }
+.xt-peer-pill.is-warn { color: #f1c27d; border-color: rgba(241, 194, 125, 0.34); background: rgba(241, 194, 125, 0.10); }
+.xt-peer-pill.is-bad { color: #ff929b; border-color: rgba(240, 97, 109, 0.4); background: rgba(240, 97, 109, 0.11); }
+.xt-peer-pill.is-info { color: #cfc5ff; border-color: rgba(123, 92, 246, 0.4); background: rgba(123, 92, 246, 0.14); }
+.xt-peer-pill.is-off { color: #7d8799; }
+
+.xt-peer-own {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 4px 0 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid #242d3a;
+  background: #0f141b;
+}
+.xt-peer-own-head { display: flex; align-items: center; gap: 10px; }
+.xt-peer-avatar {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  border: 1px solid #3a315d;
+  background: linear-gradient(180deg, #2a2245 0%, #1a1728 100%);
+  color: #e8e1ff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.xt-peer-avatar--me {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  font-size: 12px;
+}
+.xt-peer-own-fields {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.xt-peer-name-row { display: flex; align-items: center; gap: 6px; }
+.xt-peer-name-input { flex: 1 1 auto; min-width: 0; height: 32px; }
+.xt-peer-name-row .xt-btn { flex: 0 0 auto; height: 32px; }
+.xt-peer-id-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.xt-peer-id {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid #263040;
+  background: #151b24;
+  color: #8e99ad;
+  font-family: var(--xt-mono, "SFMono-Regular", Consolas, monospace);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.xt-peer-id-row .xt-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10px;
+  border-radius: 6px;
+}
+.xt-peer-own-addr {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 9px;
+  border-top: 1px solid #1e2632;
+}
+.xt-peer-addr-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.xt-peer-account-sel {
+  flex: 0 1 150px;
+  width: 150px;
+  max-width: 100%;
+  height: 32px;
+  font-size: 11.5px;
+}
+.xt-peer-asset-sel {
+  flex: 0 1 180px;
+  width: 180px;
+  max-width: 100%;
+  height: 32px;
+  font-size: 11.5px;
+}
+.xt-peer-address {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: block;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #283142;
+  background: #131922;
+  color: #e0e7f4;
+  font-family: var(--xt-mono, "SFMono-Regular", Consolas, monospace);
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+  user-select: all;
+}
+.xt-peer-address.is-empty { color: #6d7789; font-family: inherit; font-style: italic; }
+.xt-peer-copy-btn { flex: 0 0 auto; height: 32px; }
+.xt-peer-sync-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 9px;
+  border-top: 1px solid #1e2632;
+}
+.xt-peer-sync {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.xt-peer-sync-line {
+  font-size: 10.5px;
+  line-height: 1.42;
+  color: #8b96a9;
+  overflow-wrap: anywhere;
+}
+.xt-peer-sync-line.is-warn { color: #e8bd7f; }
+.xt-peer-sync-line.is-error { color: #ff8d97; }
+.xt-peer-sync-row .xt-btn { flex: 0 0 auto; height: 30px; }
+
+.xt-peer-privacy {
+  margin: 0 0 9px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(123, 92, 246, 0.24);
+  background: rgba(123, 92, 246, 0.075);
+  color: #b9b3d8;
+  font-size: 10.5px;
+  line-height: 1.48;
+}
+.xt-peer-people-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.xt-peer-people-title {
+  color: #e2e8f2;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.xt-peer-list { display: flex; flex-direction: column; gap: 6px; }
+.xt-peer-empty {
+  align-items: flex-start;
+  padding: 14px 12px;
+  text-align: left;
+  color: #7f899b;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.xt-peer-person {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid #232d3a;
+  background: #111720;
+}
+.xt-peer-person:hover { border-color: #334155; }
+.xt-peer-person .xt-peer-avatar { width: 32px; height: 32px; border-radius: 10px; font-size: 10px; }
+.xt-peer-person-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.xt-peer-person-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.xt-peer-person-name {
+  color: #eef2f9;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.xt-peer-person-badges { display: inline-flex; flex-wrap: wrap; gap: 5px; }
+.xt-peer-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.045em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.xt-peer-badge.is-relay { color: #8fe3c0; background: rgba(49, 191, 138, 0.12); border-color: rgba(49, 191, 138, 0.34); }
+.xt-peer-badge.is-github { color: #cdbfff; background: rgba(123, 92, 246, 0.14); border-color: rgba(123, 92, 246, 0.38); }
+.xt-peer-person-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.xt-peer-person-assets { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.xt-peer-asset-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid #2a3545;
+  background: #18202b;
+  color: #a9b5c8;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.xt-peer-asset-chip.is-more { color: #7c8799; }
+.xt-peer-person-note { color: #788396; font-size: 10px; line-height: 1.38; }
+.xt-peer-msg { margin: 6px 0 0; }
+
+/* Peer transfer delivery failure notice (side toast variant) */
+.xt-side-toast--notice { align-items: flex-start; padding: 10px 14px 10px 10px; max-width: 360px; }
+.xt-side-toast--notice .xt-side-toast__icon--notice {
+  width: 26px;
+  height: 26px;
+  flex-basis: 26px;
+  font-size: 13px;
+  font-weight: 800;
+}
+.xt-side-toast--notice.is-error { border-color: rgba(240, 97, 109, 0.52); }
+.xt-side-toast--notice.is-error .xt-side-toast__icon--notice { color: #ff929b; border-color: rgba(240, 97, 109, 0.45); }
+.xt-side-toast--notice .xt-side-toast__body { gap: 3px; }
+.xt-side-toast--notice .xt-side-toast__amount { line-height: 1.4; overflow-wrap: anywhere; }
+
+@media (max-width: 800px) {
+  .xt-peer-addr-row .xt-peer-asset-sel { flex-basis: 100%; width: 100%; }
+  .xt-peer-address { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .xt-peer-sync-row { flex-direction: column; align-items: stretch; }
+}

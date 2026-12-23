@@ -16,7 +16,11 @@ namespace ExodusTestSetup
         {
             bool silent = false;
             bool noLaunch = false;
+            bool updateMode = false;
+            int waitPid = 0;
             string installDir = null;
+            string dataDir = null;
+            string relaunchArgs = null;
 
             foreach (string rawArg in args)
             {
@@ -31,6 +35,12 @@ namespace ExodusTestSetup
                 {
                     noLaunch = true;
                 }
+                else if (arg.Equals("/update", StringComparison.OrdinalIgnoreCase) ||
+                         arg.Equals("--update", StringComparison.OrdinalIgnoreCase))
+                {
+                    updateMode = true;
+                    silent = true;
+                }
                 else if (arg.StartsWith("/dir=", StringComparison.OrdinalIgnoreCase))
                 {
                     installDir = arg.Substring(5).Trim('"');
@@ -38,6 +48,26 @@ namespace ExodusTestSetup
                 else if (arg.StartsWith("--dir=", StringComparison.OrdinalIgnoreCase))
                 {
                     installDir = arg.Substring(6).Trim('"');
+                }
+                else if (arg.StartsWith("/datadir=", StringComparison.OrdinalIgnoreCase))
+                {
+                    dataDir = arg.Substring(9).Trim('"');
+                }
+                else if (arg.StartsWith("--datadir=", StringComparison.OrdinalIgnoreCase))
+                {
+                    dataDir = arg.Substring(10).Trim('"');
+                }
+                else if (arg.StartsWith("/pid=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int.TryParse(arg.Substring(5).Trim('"'), out waitPid);
+                }
+                else if (arg.StartsWith("/relaunchargs=", StringComparison.OrdinalIgnoreCase))
+                {
+                    relaunchArgs = arg.Substring(14).Trim('"');
+                }
+                else if (arg.Equals("/relaunch", StringComparison.OrdinalIgnoreCase))
+                {
+                    noLaunch = false;
                 }
             }
 
@@ -49,17 +79,30 @@ namespace ExodusTestSetup
                     "ExodusTest");
             }
             installDir = Path.GetFullPath(installDir);
+            if (string.IsNullOrEmpty(dataDir))
+            {
+                dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExodusTest", "userData");
+            }
+            dataDir = Path.GetFullPath(dataDir);
 
             if (silent)
             {
                 try
                 {
-                    InstallerEngine.Install(installDir, noLaunch, null);
+                    if (waitPid > 0) InstallerEngine.WaitForProcessExit(waitPid, 120000);
+                    InstallerEngine.Install(installDir, noLaunch, null, dataDir, relaunchArgs, updateMode);
                     return 0;
                 }
                 catch (Exception ex)
                 {
                     try { Console.Error.WriteLine(ex.ToString()); } catch { }
+                    try
+                    {
+                        string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExodusTest", "updates");
+                        Directory.CreateDirectory(logDir);
+                        File.AppendAllText(Path.Combine(logDir, "installer-error.log"), "[" + DateTime.UtcNow.ToString("o") + "] " + ex + Environment.NewLine);
+                    }
+                    catch { }
                     return 1;
                 }
             }
@@ -104,7 +147,7 @@ namespace ExodusTestSetup
             Controls.Add(title);
 
             Label subtitle = new Label();
-            subtitle.Text = "A separate, isolated Exodus wallet simulation.\nNo Exodus installation, Node.js or build tools are required.";
+            subtitle.Text = "A separate, isolated Exodus wallet simulation.\nNo Exodus installation, Node.js or build tools are required.\nAutomatic updates keep it up to date (portfolio data stays local).";
             subtitle.Font = new Font(Font.FontFamily, 9.5f, FontStyle.Regular);
             subtitle.ForeColor = Color.FromArgb(70, 78, 100);
             subtitle.AutoSize = true;
@@ -124,6 +167,7 @@ namespace ExodusTestSetup
                 "\u2022  Creates an \u201cExodus Test\u201d shortcut on your Desktop and Start Menu\r\n" +
                 "\u2022  Uses its own data folder: %LOCALAPPDATA%\\ExodusTest\\userData\r\n" +
                 "\u2022  Never opens or modifies your real Exodus wallet\r\n" +
+                "\u2022  Auto-updates from official GitHub releases (your portfolios stay local)\r\n" +
                 "\u2022  Needs about 450 MB of free disk space";
             info.Font = new Font(Font.FontFamily, 9f, FontStyle.Regular);
             info.ForeColor = Color.FromArgb(36, 42, 58);
@@ -211,7 +255,7 @@ namespace ExodusTestSetup
                             BeginInvoke((Action)delegate { _statusLabel.Text = message; });
                         }
                         catch { }
-                    });
+                    }, null, null, false);
                 }
                 catch (Exception ex)
                 {
@@ -256,7 +300,22 @@ namespace ExodusTestSetup
     {
         private const string PayloadResourceName = "payload.zip";
 
-        public static void Install(string installDir, bool noLaunch, Action<string> progress)
+        public static void WaitForProcessExit(int pid, int timeoutMs)
+        {
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                if (p == null) return;
+                if (!p.WaitForExit(timeoutMs))
+                    throw new InvalidOperationException("Timed out waiting for Exodus Test to exit before updating.");
+            }
+            catch (ArgumentException)
+            {
+                // Process already exited.
+            }
+        }
+
+        public static void Install(string installDir, bool noLaunch, Action<string> progress, string dataDirArg, string relaunchArgs, bool updateMode)
         {
             if (string.IsNullOrEmpty(installDir))
                 throw new InvalidOperationException("No installation folder was specified.");
@@ -270,11 +329,17 @@ namespace ExodusTestSetup
                 throw new InvalidOperationException("Refusing to install into an unsafe folder: " + installDir);
             }
 
-            if (Process.GetProcessesByName("ExodusTest").Length > 0)
-                throw new InvalidOperationException("Exodus Test is currently running. Close it and run setup again.");
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                if (Process.GetProcessesByName("ExodusTest").Length == 0) break;
+                if (attempt == 29) throw new InvalidOperationException("Exodus Test is currently running. Close it and run setup again.");
+                Thread.Sleep(1000);
+            }
 
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string dataDir = Path.Combine(localAppData, "ExodusTest", "userData");
+            string dataDir = string.IsNullOrEmpty(dataDirArg)
+                ? Path.Combine(localAppData, "ExodusTest", "userData")
+                : Path.GetFullPath(dataDirArg);
             string tempZip = Path.Combine(Path.GetTempPath(), "ExodusTestSetup-" + Guid.NewGuid().ToString("N") + ".zip");
 
             try

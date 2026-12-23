@@ -56,14 +56,14 @@ Exodus Test is built from three kinds of files:
 
 | File | Lines / size | Purpose |
 | --- | --- | --- |
-| `sim-source/src/app/main/sim-main.js` | ~1,536 lines, 60 KB | Main-process simulation layer (fresh profiles start at zero) |
-| `sim-source/src/static/sim/sim.js` | ~2,538 lines, 106 KB | Renderer UI + Native Redux store hydration |
-| `sim-source/src/static/sim/sim.css` | ~2,604 lines, 63 KB | Styles for the dialog/panel |
-| `installer/ExodusTestSetup.cs` | 305 lines, 14 KB | Standalone installer (`ExodusTest-Setup.exe`) |
-| `installer/build.ps1` | 71 lines, 3 KB | Builds the standalone installer |
-| `tools/extract-copy.js` | 97 lines, 4 KB | Read-only copy of your installed Exodus into `install\` |
-| `tools/patch-copy.js` | 238 lines, 12 KB | Applies the small patches to the isolated copy |
-| `tools/verify-release.ps1` | 228 lines, 11 KB | Checks a setup exe + payload against this repo without running it |
+| `sim-source/src/app/main/sim-main.js` | ~5,022 lines, 192 KB | Main-process simulation layer: state, prices, network blocking, IPC, private hashed peer registry, sealed peer transfers and deferred delivery |
+| `sim-source/src/static/sim/sim.js` | ~11,220 lines, 470 KB | Renderer UI, native Redux store hydration, fee bridge, native Send bridge (sending screen, Sent dialog), notifications and peer card |
+| `sim-source/src/static/sim/sim.css` | ~6,083 lines, 152 KB | Styles for the dialog/panel, peer card and native Send bridge |
+| `installer/ExodusTestSetup.cs` | 346 lines, 14 KB | Standalone installer (`ExodusTest-Setup.exe`) |
+| `installer/build.ps1` | 80 lines, 3 KB | Builds the standalone installer |
+| `tools/extract-copy.js` | 114 lines, 4 KB | Read-only copy of your installed Exodus into `install\` |
+| `tools/patch-copy.js` | 255 lines, 12 KB | Applies the small patches to the isolated copy |
+| `tools/verify-release.ps1` | 263 lines, 11 KB | Checks a setup exe + payload against this repo without running it |
 | `tools/*.ps1`, `tools/*.js` | small helpers | Shortcut, launch and QA/screenshot helpers |
 
 `sim-source/` is the canonical copy; `install/resources/app/` contains identical copies of these
@@ -157,15 +157,16 @@ Search for the patch markers in the UI bundle to confirm there are no others:
 Select-String -Path install\resources\app\src\app\ui\index.js -Pattern 'EXODUS_TEST_' -AllMatches | ForEach-Object { $_.Matches.Value } | Group-Object | Select-Object Count,Name
 ```
 
-Patched file hashes (must match `installer/release-manifest.json` and `install/PATCHES.json`):
+Patched file hashes (current source; the shipped v1.1.0 release hashes are recorded in
+`installer/release-manifest.json` and will change with the next installer build):
 
 ```text
 src/app/main/index.js          92d90cbd4e32ec8bfd76b57b0083059f8bd2831b3c69b3a25d4011909d8dec0e
 src/static/exodus-prod.html    a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49
 package.json                   c424e3519a7676020ced55beafc5577f8f1baec922b5e3a797736a204ff04932
-src/app/main/sim-main.js       3e224b7db9d4e41096c4dff44c9ad3e2c735abb868776c6a3092dd82e8a1351c
-src/static/sim/sim.js          f169eb02267f1081a1fae8f8eb230a163c9c3b2479e4689cdce91098fae0bd80
-src/static/sim/sim.css         ce1a0085f169b3ab4d67de58a27fce5c58d77a1a2538c433cd4fa5eb75492886
+src/app/main/sim-main.js       3bf5e559309d5de9cb501e604d5a1ef5a88c03ffe33849db0d632aff16b17e33
+src/static/sim/sim.js          b3f561b39eba307d75741ca56de941c5a088410840b4b663f367a93e80cf2394
+src/static/sim/sim.css         f9a67f9fb4adb3f592100a9b40ac604acea296ad5904f034de40cce908833a35
 ```
 
 Check them:
@@ -190,13 +191,19 @@ Everything this project sends over the network:
 | `sim-main.js` (main process only) | `api.coingecko.com` — `/api/v3/coins/markets` | Primary spot prices / 24h change / sparklines |
 | `sim-main.js` | `api.coinpaprika.com` — `/v1/tickers` | Fallback tickers |
 | `sim-main.js` | `api.binance.com` — `/api/v3/ticker/24hr`, `/api/v3/klines` | Bulk tickers and real historical candles |
+| `sim-main.js` (only when GitHub peer sync is enabled) | `api.github.com` — `/repos/junoooo1/exodus-test-registry/contents/...` | Private hashed peer registry: publish hashed peer record, read tracked peers, deliver/clean up hashed transfer files (hashes, recipient proof and sealed sender-address ciphertext). Disable with `EXODUS_TEST_GITHUB_SYNC=0`. |
 | Installer UI link (only if clicked) | `https://github.com/junoooo1/exodus-test` | Opens the repo in your browser |
 
 - No accounts, analytics, telemetry, crash reporting, ads or remote control.
 - Renderer requests (`http://`, `https://`, `ws://`, `wss://` in any Electron session) are
   cancelled by `blockNetwork()` via `session.webRequest.onBeforeRequest`.
 - The IPC handlers reject calls whose sender URL is not `file:`.
-- Cached responses live only in `<datadir>\exodus-sim\market-cache.json` and `history-cache.json`.
+- Cached responses live only in `<datadir>\exodus-sim\market-cache.json`, `history-cache.json` and
+  `network-cache.json` (hashed peer records, remote self SHA, processed transfer IDs — no raw addresses).
+- Peer sync also writes the same hashed peer record to the local relay folder and, if enabled, to
+  the private registry repo. Transfer files carry only address hashes, a recipient proof and the
+  AES-256-GCM-sealed sender address (decryptable only with the recipient's raw address); raw
+  receive addresses stay in `<datadir>\exodus-sim\identity.json`.
 - The original Exodus app code inside the copy may still contain its own dormant update/network
   code, but its renderer network is blocked and the simulation does not invoke Exodus' network
   services. Everything loaded at startup is in `sim-main.js` / `sim.js`.
@@ -215,7 +222,10 @@ Select-String -Path sim-source\src\app\main\sim-main.js,sim-source\src\static\si
 | --- | --- |
 | `%LOCALAPPDATA%\Programs\ExodusTest\` | Installed app files (written by the installer) |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\simulation.json` | Your simulated holdings/transactions |
+| `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\identity.json` | Your local peer identity, editable display name and raw receive addresses (kept local, never uploaded) |
+| `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\network-cache.json` | Cached hashed peer records, remote self SHA and processed transfer IDs |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\market-cache.json`, `history-cache.json` | Cached public market data |
+| `%APPDATA%\ExodusTest\relay\` | Shared same-PC relay: hashed peer records and transfer inboxes (address hashes, recipient proof and sealed sender-address ciphertext; override with `EXODUS_TEST_RELAY_DIR`) |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus.wallet\` | The test copy's own dummy profile |
 | `%APPDATA%\exodus` / `%LOCALAPPDATA%\exodus` | **Never opened or modified by Exodus Test.** The original installation is only read (hashed/copied) if you choose the manual source build, and you can see that in `tools/extract-copy.js` |
 | Desktop + Start Menu `Exodus Test.lnk` | Created by the installer; delete them to uninstall |

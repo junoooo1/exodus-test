@@ -1,6 +1,6 @@
 {
   "name": "exodus-test-builder",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Exodus Test isolated wallet simulation: full source, source build tools, and standalone installer builder. The original Exodus installation is read-only.",
   "scripts": {
@@ -10,7 +10,9 @@
     "launch": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\launch.ps1",
     "rebuild": "npm run extract && npm run patch && npm run shortcut",
     "installer": "powershell -NoProfile -ExecutionPolicy Bypass -File installer\\build.ps1",
-    "shortcut:remove": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\create-shortcut.ps1 -Remove"
+    "shortcut:remove": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\create-shortcut.ps1 -Remove",
+    "release": "node tools/publish-update.js",
+    "release:publish": "node tools/publish-update.js --publish"
   },
   "devDependencies": {
     "@electron/asar": "^4.0.1"

@@ -40,6 +40,17 @@ function patchBundle() {
   let s = fs.readFileSync(UI_BUNDLE, 'utf8');
   let changed = false;
 
+  // Exodus Test: allow deleting any non-original portfolio (original/exodus_0 stays locked).
+  // Native build blocks deletion in this isolated test profile (e2eSync/profile gating / balance guards).
+  const allowDeleteOtherPortfoliosNeedle = `t.default=Object(n.createSelector)(u.default.walletAccounts.get,l.default,s.default,o.getWalletAccountHasDustFiatTotalSelector,c.default,i.default,(e,t,r,n,s,o)=>i=>{const{source:c,index:l}=e(i),u="This cannot be undone.";if("trezor"===c)return{reason:"DISABLE",canDisable:!0,reasonText:u};if(0===l)return{reason:"DEFAULT_PORTFOLIO",canDisable:!1,reasonText:"The original portfolio cannot be deleted."};const d=t.some(({toWalletAccount:e})=>i===e),{canDisable:p,reasonText:f=u}=o(i);if(!1===p)return{reason:"IN_USE_BY_APP",canDisable:p,reasonText:f};const h=n(i);if(a.ENV_DEV&&!d&&h){return{reason:"FIAT_DUST",canDisable:!0,reasonText:\`Portfolio still holds \${s(i)}. This cannot be undone.\`}}return d||r(i)?{reason:"BALANCE",canDisable:!1,reasonText:"Only empty portfolios with zero balance can be deleted."}:{reason:"DISABLE",canDisable:!0,reasonText:u}})`;
+  const allowDeleteOtherPortfoliosReplacement = `t.default=Object(n.createSelector)(u.default.walletAccounts.get,l.default,s.default,o.getWalletAccountHasDustFiatTotalSelector,c.default,i.default,(e,t,r,n,s,o)=>i=>{const{source:c,index:l}=e(i),u="This cannot be undone.";if(0===l)return{reason:"DEFAULT_PORTFOLIO",canDisable:!1,reasonText:"The original portfolio cannot be deleted."};return{reason:"DISABLE",canDisable:!0,reasonText:u}})`;
+  if (s.includes(allowDeleteOtherPortfoliosNeedle)) {
+    s = s.replace(allowDeleteOtherPortfoliosNeedle, allowDeleteOtherPortfoliosReplacement);
+    changed = true;
+  } else if (!s.includes(allowDeleteOtherPortfoliosReplacement)) {
+    console.warn('[patch-copy] delete-portfolio selector hook not found (bundle may have changed)');
+  }
+
   // Expose webpack's require() so the simulation layer can resolve the native
   // store/selectors immediately instead of waiting for a lazily evaluated
   // globals module.

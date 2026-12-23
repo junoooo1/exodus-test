@@ -241,7 +241,7 @@ $urlMatches = @(Select-String -LiteralPath $urlFiles -Pattern 'https?://[^\s''"`
 $hosts = @($urlMatches | ForEach-Object {
     try { ([Uri]$_).Host.ToLowerInvariant() } catch { '' }
   } | Where-Object { $_ -and $_ -ne '*' } | Sort-Object -Unique)
-$allowedHosts = @('api.coingecko.com', 'api.coinpaprika.com', 'api.binance.com', 'github.com', 'www.w3.org', 'www.coingecko.com')
+$allowedHosts = @('api.coingecko.com', 'api.coinpaprika.com', 'api.binance.com', 'api.github.com', 'github.com', 'www.w3.org', 'www.coingecko.com')
 $unexpectedHosts = @($hosts | Where-Object { $allowedHosts -notcontains $_ })
 Check ($unexpectedHosts.Count -eq 0) `
   'Only expected network hosts appear in project code' `
