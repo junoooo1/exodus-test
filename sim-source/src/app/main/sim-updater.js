@@ -12,6 +12,11 @@ const { app } = electron;
 const IS_MAC = process.platform === 'darwin';
 const PLATFORM_KEY = IS_MAC ? ('darwin-' + process.arch) : ('win32-' + process.arch);
 
+// Check the release feed every minute while running so a newly published
+// version is downloaded and applied automatically within about a minute.
+const UPDATE_CHECK_INTERVAL_MS = 60 * 1000;
+const UPDATE_FOCUS_THROTTLE_MS = 60 * 1000;
+
 // macOS self-update helper. Runs detached after the app has quit, swaps the
 // .app bundle with rollback, strips Gatekeeper quarantine and relaunches the
 // new version with the original arguments (including --datadir).
@@ -667,7 +672,7 @@ function createUpdater(opts) {
       return getPublicStatus();
     }
     setTimeout(() => { checkForUpdates('startup').catch(() => {}); }, 5000);
-    timer = setInterval(() => { checkForUpdates('interval').catch(() => {}); }, 4 * 60 * 60 * 1000);
+    timer = setInterval(() => { checkForUpdates('interval').catch(() => {}); }, UPDATE_CHECK_INTERVAL_MS);
     return getPublicStatus();
   }
 
@@ -677,7 +682,7 @@ function createUpdater(opts) {
 
   function onFocus() {
     const now = Date.now();
-    if (now - lastCheckAt < 10 * 60 * 1000) return;
+    if (now - lastCheckAt < UPDATE_FOCUS_THROTTLE_MS) return;
     checkForUpdates('focus').catch(() => {});
   }
 

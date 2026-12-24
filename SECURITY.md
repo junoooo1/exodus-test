@@ -44,18 +44,18 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
   `NotSigned` and Windows SmartScreen may show "Windows protected your PC". Only click
   **More info → Run anyway** if you downloaded it from the official Releases page and the SHA-256
   matches.
-- **Verify the hash (v1.3.3 release):**
+- **Verify the hash (v1.3.4 release):**
 
   ```powershell
   Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
-  # 4b1a3d24590309a66d32d6e8b0c8b5fa54e0118334c496c21da8168af539ed46
+  # 698ba191342066d854b206a9319a8ba0c77d53b54e55ebf48bc6e70e3e31529f
 
   (Get-Item .\ExodusTest-Setup.exe).Length
   # 190770688 bytes
   ```
 
-  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,737,410 bytes, SHA-256
-  `cc0c0327ba53e4c97fd56d7b3fa64321d4af77217e6fd27ba096b889d63c472d`.
+  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,737,522 bytes, SHA-256
+  `aa60a1f2181b6b33bd4c4439ee296b51de2356bdf0280a22786e1946f845318d`.
 
   The current hashes/sizes are also in the release notes and
   `installer/release-manifest.json`. If they differ, **do not run it**.
@@ -67,9 +67,10 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 - **Prefer not to run prebuilt binaries?** Use the
   [manual install from source](README.md#manual-install-from-source-nodejs-2212-and-npm) with
   Node.js 22.12+ and npm, or rebuild the installer yourself with `npm run installer`.
-- **v1.2.0 users:** the updater module never loaded, so v1.2.0 cannot self-update. Install v1.3.3
+- **v1.2.0 users:** the updater module never loaded, so v1.2.0 cannot self-update. Install v1.3.4
   (or any v1.3.0+) manually once; your data folder is kept, and after that automatic updates work.
-  v1.3.0, v1.3.1 and v1.3.2 clients auto-update to v1.3.3 on Windows and macOS.
+  v1.3.0, v1.3.1, v1.3.2 and v1.3.3 clients auto-update to v1.3.4 on Windows and macOS; v1.3.4 and
+  newer check the feed about every minute while running and auto-apply verified updates.
 
 ## Audit it yourself
 
@@ -79,7 +80,7 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
    - `sim-source/src/app/main/sim-main.js` — main-process simulation layer: state file, price
      fetching, live fiat exchange rates, network blocking, isolation guard (`assertIsolated`), IPC
      handlers, private hashed peer registry, GitHub token handling and sealed peer transfers.
-   - `sim-source/src/app/main/sim-updater.js` — automatic updater for Windows and macOS.
+   - `sim-source/src/app/main/sim-updater.js` — automatic updater for Windows and macOS (checks the release feed about every minute while running, downloads, verifies size + SHA-256 and auto-applies).
    - `sim-source/src/static/sim/sim.js` — renderer UI: Add Transaction dialog, balances editor,
      USD conversion, simulated Buy/Sell fiat bridge, state sync into the native store, native Send
      bridge, native Staking bridge (8 assets, simulated positions/rewards, pending unbonding, native
@@ -115,8 +116,8 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
 6. **Or build from source** — after `npm run extract`, compare `install/resources/app` with your
    official Exodus `app.asar` (SHA-256 printed by the extract script; base hash
    `99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df`).
-   For v1.3.3 the embedded payload hash (`5ab4dc2a2a905008c9c32f971ecbbcdd34957f8c267113228bf01516797f58a4`,
-   190,391,323 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
+   For v1.3.4 the embedded payload hash (`312cb3bf4483073069ba973ce16acc9c5dbe18480c1ca4aa0a9f54f7945a2948`,
+   190,391,432 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
    app source files plus the two gitignored encrypted token files, checked by
    `tools/check-embedded-token.js` without printing the token value.
 

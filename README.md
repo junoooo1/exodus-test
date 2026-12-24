@@ -12,6 +12,11 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 
 ---
 
+## What's new (v1.3.4)
+
+- **Checks for updates every minute and applies them automatically:** the app now checks the GitHub Releases feed about 5 seconds after startup, every minute while running, and on window focus (at most once a minute) instead of every 4 hours. When a newer version is published, it downloads that platform's asset, verifies its size and SHA-256, and applies it automatically — quitting, swapping in the update (with backup/rollback on macOS) and relaunching with your portfolios, settings and `--datadir` preserved — so new releases land within about a minute without a manual check or restart.
+- **Updater/feed compatibility kept:** v1.3.0, v1.3.1, v1.3.2 and v1.3.3 clients on Windows and macOS auto-update to v1.3.4 with portfolios, settings and `--datadir` preserved. Everything from v1.3.3 (native simulated Staking for all 8 assets, pending unbonding, Confirmed toast) is unchanged.
+
 ## What's new (v1.3.3)
 
 - **Native Staking now works with simulated balances:** the stock Exodus Staking UI (`/earnRewards` dashboard and asset pages) is used as-is — no overlay or custom staking pane. All eight staking cards are enabled — Aptos (APT) 6.80%, Cardano (ADA) 2.80%, Cosmos (ATOM) 15.58%, Injective (INJ) 11.84%, Kava (KAVA) 13.41%, Polygon (MATIC) 4.20%, Solana (SOL) 7.40% and Tezos (XTZ) 5.20% — and simulated rewards accrue continuously at the shown APY.
@@ -120,13 +125,13 @@ You don't need Node.js, Git, build tools or an existing Exodus install for eithe
    (Get-Item .\ExodusTest-Setup.exe).Length
    ```
 
-   Latest release (`v1.3.3`):
+   Latest release (`v1.3.4`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-Setup.exe` |
    | Size | `190,770,688` bytes (~181.9 MB) |
-   | SHA-256 | `4b1a3d24590309a66d32d6e8b0c8b5fa54e0118334c496c21da8168af539ed46` |
+   | SHA-256 | `698ba191342066d854b206a9319a8ba0c77d53b54e55ebf48bc6e70e3e31529f` |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the file.
 3. Run it and click **Install & Launch**. You need about 450 MB of free disk space and no admin rights. The app installs to `%LOCALAPPDATA%\Programs\ExodusTest`, with **Exodus Test** shortcuts on your Desktop and Start Menu.
@@ -141,7 +146,7 @@ You don't need Node.js, Git, build tools or an existing Exodus install for eithe
 
 Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [`installer/ExodusTestSetup.cs`](installer/ExodusTestSetup.cs), build script: [`installer/build.ps1`](installer/build.ps1).
 
-**Upgrading from v1.2.0?** Run the v1.3.3 installer manually once — v1.2.0's updater module never loaded, so it cannot update itself. Your `%LOCALAPPDATA%\ExodusTest\userData` data is kept. v1.3.0, v1.3.1 and v1.3.2 users update automatically to v1.3.3.
+**Upgrading from v1.2.0?** Run the v1.3.4 installer manually once - v1.2.0's updater module never loaded, so it cannot update itself. Your `%LOCALAPPDATA%\ExodusTest\userData` data is kept. v1.3.0, v1.3.1, v1.3.2 and v1.3.3 users update automatically to v1.3.4.
 
 ### macOS Apple Silicon (arm64)
 
@@ -153,13 +158,13 @@ Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [
    stat -f%z ExodusTest-arm64-mac.zip
    ```
 
-   Latest release (`v1.3.3`):
+   Latest release (`v1.3.4`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-arm64-mac.zip` (`ExodusTest.app` inside) |
-   | Size | `168,737,410` bytes (~160.9 MB) |
-   | SHA-256 | `cc0c0327ba53e4c97fd56d7b3fa64321d4af77217e6fd27ba096b889d63c472d` |
+   | Size | `168,737,522` bytes (~160.9 MB) |
+   | SHA-256 | `aa60a1f2181b6b33bd4c4439ee296b51de2356bdf0280a22786e1946f845318d` |
    | Requirements | macOS 12 Monterey or newer, Apple Silicon (arm64) only |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the app.
@@ -183,7 +188,7 @@ Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [
 
 ## Automatic updates
 
-Both the Windows and macOS builds check the GitHub Releases feed `https://github.com/junoooo1/exodus-test/releases/latest/download/update-feed.json` about 5 seconds after startup, every 4 hours, and on window focus (at most every 10 minutes). When a newer version is published, the app downloads that platform's asset, verifies its size and SHA-256, and installs it while keeping your portfolios and data:
+Both the Windows and macOS builds check the GitHub Releases feed `https://github.com/junoooo1/exodus-test/releases/latest/download/update-feed.json` about 5 seconds after startup, every minute while running, and on window focus (at most once a minute). When a newer version is published, the app downloads that platform's asset, verifies its size and SHA-256, and applies it automatically while keeping your portfolios and data, so a new release lands within about a minute:
 
 - **Windows:** runs the downloaded `ExodusTest-Setup.exe` silently with `/silent /nolaunch /update /dir=<install folder> /datadir=<data folder>`, then relaunches with `--datadir` and `--updated`.
 - **macOS:** stages `ExodusTest.app`, validates the executable, CodeResources and version, then a detached helper waits for the app to quit, backs up the previous bundle to `~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app`, swaps in the new bundle with rollback, strips quarantine, re-registers with LaunchServices and reopens it with the original arguments. The helper logs to `~/Library/Application Support/ExodusTest/userData/updates/updater.log`. Auto-update requires `ExodusTest.app` to be in a writable folder such as `/Applications` (not App Translocation from Downloads).

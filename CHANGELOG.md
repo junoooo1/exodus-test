@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.4 - 2026-12-24
+
+### Changed
+- **Update checks every minute with automatic apply:** the updater now checks the GitHub Releases feed about 5 seconds after startup, every minute while the app is running, and on window focus at most once a minute (previously every 4 hours and on focus at most every 10 minutes). Auto-download and auto-apply remain on by default: a newer release is downloaded, its size and SHA-256 verified, then the app quits, swaps in the update (with backup/rollback on macOS) and relaunches with portfolios, settings and `--datadir` preserved, so new releases apply within about a minute without a manual check or restart.
+
+### Notes
+- **Updater/feed compatibility kept:** v1.3.0, v1.3.1, v1.3.2 and v1.3.3 clients on Windows and macOS auto-update to v1.3.4 (their existing startup/focus/4-hour check picks it up); v1.3.4 and newer check the feed every minute so later releases apply within about a minute. Everything from v1.3.3 is unchanged.
+
 ## v1.3.3 - 2026-12-24
 
 ### Added

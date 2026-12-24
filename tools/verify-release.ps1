@@ -10,7 +10,7 @@
   Usage (from the repo root):
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -Setup "$env:USERPROFILE\Downloads\ExodusTest-Setup.exe"
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip ".\dist\ExodusTest-1.3.3-arm64-mac.zip"
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip ".\dist\ExodusTest-1.3.4-arm64-mac.zip"
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -SkipZipCompare
 #>
 param(

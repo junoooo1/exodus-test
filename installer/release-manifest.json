@@ -1,12 +1,12 @@
 {
   "name": "Exodus Test",
-  "version": "1.3.3",
-  "release_tag": "v1.3.3",
+  "version": "1.3.4",
+  "release_tag": "v1.3.4",
   "asset": "ExodusTest-Setup.exe",
   "asset_size_bytes": 190770688,
-  "asset_sha256": "4b1a3d24590309a66d32d6e8b0c8b5fa54e0118334c496c21da8168af539ed46",
-  "embedded_payload_zip_size_bytes": 190391323,
-  "embedded_payload_zip_sha256": "5ab4dc2a2a905008c9c32f971ecbbcdd34957f8c267113228bf01516797f58a4",
+  "asset_sha256": "698ba191342066d854b206a9319a8ba0c77d53b54e55ebf48bc6e70e3e31529f",
+  "embedded_payload_zip_size_bytes": 190391432,
+  "embedded_payload_zip_sha256": "312cb3bf4483073069ba973ce16acc9c5dbe18480c1ca4aa0a9f54f7945a2948",
   "base_application": "Exodus Desktop 26.12.14 (official Windows installation) for Windows; Electron 41.0.3 darwin-arm64 (official Electron release) for macOS",
   "base_app_asar_sha256": "99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df",
   "default_profile": "Zero start: no holdings and no simulated transactions on a fresh profile. Press Insert (or Cmd+K on macOS) to open the Add Transaction / Balances panel.",
@@ -42,8 +42,8 @@
     ],
     "added_file_sha256": {
       "src/app/main/sim-main.js": "796c512f5dd7df4fe211d674d1f3e5926889f13c69f3e00211cb8a6152e578dd",
-      "src/app/main/sim-updater.js": "2062415c2b7f814ab8e186862ff6f737bbe819b07e59796fb577ec7addbdf3fb",
-      "src/app/main/app-version.json": "c562ed8f2f4bc5e242f5afe49677898287f6320d36f807d911ed124493793864",
+      "src/app/main/sim-updater.js": "af687509efb13e6e80113610606f1556e695ac81ecbd7592e44757df701f4cbd",
+      "src/app/main/app-version.json": "efb82793f5998969d84723cb29bb88d637b961875c3e0e8f54aa6470a3fb5bfc",
       "src/static/sim/sim.css": "098979ea99552ba0764bbe623377a8287ec2e3bd2d09282af7e6024cbee74394",
       "src/static/sim/sim.js": "197777796bcfe7b010bac1504dc3bc2cfa01ec32c769d77b5d7c7a05ea10b920"
     },
@@ -62,11 +62,11 @@
   ],
   "updater_behavior": [
     "Feed: https://github.com/junoooo1/exodus-test/releases/latest/download/update-feed.json (HTTPS only; top-level Windows asset plus assets.win32-x64 and assets.darwin-arm64)",
-    "Checks about 5 seconds after startup, every 4 hours, and on window focus at most every 10 minutes; downloads automatically and verifies size + SHA-256 before applying",
+    "Checks about 5 seconds after startup, every minute while running, and on window focus at most every minute; downloads automatically, verifies size + SHA-256, and applies automatically (restarting the app) while keeping portfolios, settings and --datadir",
     "Windows: runs the downloaded ExodusTest-Setup.exe silently with /silent /nolaunch /update /dir=<install folder> /datadir=<data folder>, then relaunches ExodusTest.exe with --datadir and --updated",
     "macOS: runs /usr/bin/ditto to stage the update, validates Contents/MacOS/ExodusTest, CodeResources and the bundle version, then runs a detached /bin/sh helper after quit to back up and swap ExodusTest.app with rollback, strip quarantine, re-register with LaunchServices and reopen with --datadir and --updated",
     "macOS keeps the previous bundle at ~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app and logs to ~/Library/Application Support/ExodusTest/userData/updates/updater.log",
-    "v1.2.0's Windows updater module never loaded (lazy require was blocked by native Module._resolveFilename hardening); v1.3.0 and newer load sim-updater.js eagerly, so v1.2.0 users must install v1.3.0 (or newer) manually once. v1.3.0, v1.3.1 and v1.3.2 clients update automatically to v1.3.3 on Windows and macOS.",
+    "v1.2.0's Windows updater module never loaded (lazy require was blocked by native Module._resolveFilename hardening); v1.3.0 and newer load sim-updater.js eagerly, so v1.2.0 users must install v1.3.0 (or newer) manually once. v1.3.0, v1.3.1, v1.3.2 and v1.3.3 clients auto-update to v1.3.4 on Windows and macOS; v1.3.4 and newer check the feed every minute so later releases download and apply within about a minute of publishing.",
     "Disable for testing with EXODUS_TEST_DISABLE_AUTO_UPDATE=1"
   ],
   "verification": {
@@ -104,13 +104,14 @@
     "incoming_transfer_confirmed_toast_tested": true,
     "authenticode": "NotSigned",
     "macos_signing": "ad-hoc signed with rcodesign 0.29.0, not Developer ID signed, not notarized",
-    "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS arm64 bundle was cross-built and statically verified on Windows and confirmed working on a real Apple Silicon Mac (v1.3.2 Mac peer published to the registry and delivered a live transfer to Windows). The embedded GitHub token is encrypted at rest (AES-256-GCM) inside the release artifacts; because the app decrypts it unattended, the key shares ship inside the bundle too, so this protects against plaintext/casual extraction rather than being a guarantee against a determined reverse engineer. v1.3.3 staking is simulated only: no real blockchain staking or transactions."
+    "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS arm64 bundle was cross-built and statically verified on Windows and confirmed working on a real Apple Silicon Mac (v1.3.2 Mac peer published to the registry and delivered a live transfer to Windows). The embedded GitHub token is encrypted at rest (AES-256-GCM) inside the release artifacts; because the app decrypts it unattended, the key shares ship inside the bundle too, so this protects against plaintext/casual extraction rather than being a guarantee against a determined reverse engineer. v1.3.4 checks the update feed about every minute and auto-applies verified updates. Staking is simulated only: no real blockchain staking or transactions.",
+    "updater_checks_every_minute_tested": true
   },
-  "notes": "v1.3.3: native Exodus Staking simulation for all 8 staking assets (Aptos, Cardano, Cosmos, Injective, Kava, Polygon, Solana, Tezos) using the stock /earnRewards dashboard and asset pages with simulated balances, staking positions, continuously accruing rewards, all-time earnings, native Stake / Unstake / Claim Reward / Withdraw forms, validation and dialogs; per-chain pending unbonding (Solana ~2d, Polygon ~4d, Aptos ~14d, Cosmos/Injective/Kava ~21d) with READY TO CLAIM + native Withdraw for Solana/Polygon/Aptos and automatic release for Cosmos/Injective/Kava, immediate credit for Cardano/Tezos; native auto-restake toggle for Cosmos/Injective/Kava and auto-compounding rewards for Solana/Aptos; native History staking rows including Polygon MATIC reward claims; pending unstakes/staking positions/staking events included in Export/Import Backup (older backups still import) and state persists across reloads; incoming peer/own transfers now confirm with a Confirmed toast while the raw sender stays in History/details; v1.3.0, v1.3.1 and v1.3.2 clients auto-update on Windows and macOS with data preserved. Staking is simulated only; nothing is signed or broadcast.",
+  "notes": "v1.3.4: faster hands-free updates. The updater now checks the GitHub Releases feed about 5 seconds after startup, every minute while the app is running, and on window focus at most every minute, then auto-downloads, verifies size + SHA-256, and auto-applies the update (quits, swaps the bundle/installer, relaunches) with portfolios, settings and --datadir preserved, so a newly published release lands within about a minute without a manual check or restart. v1.3.0, v1.3.1, v1.3.2 and v1.3.3 clients update automatically to v1.3.4 (their existing startup/focus/4-hour check picks it up). Everything from v1.3.3 is unchanged: native Exodus Staking simulation for all 8 staking assets (Aptos, Cardano, Cosmos, Injective, Kava, Polygon, Solana, Tezos) with simulated balances, pending unbonding, auto-restake/auto-compound, native History staking rows, staking backups and the Confirmed incoming-transfer toast. Staking is simulated only; nothing is signed or broadcast.",
   "macos_asset": "ExodusTest-arm64-mac.zip",
-  "macos_source_zip": "ExodusTest-1.3.3-arm64-mac.zip",
-  "macos_asset_size_bytes": 168737410,
-  "macos_asset_sha256": "cc0c0327ba53e4c97fd56d7b3fa64321d4af77217e6fd27ba096b889d63c472d",
+  "macos_source_zip": "ExodusTest-1.3.4-arm64-mac.zip",
+  "macos_asset_size_bytes": 168737522,
+  "macos_asset_sha256": "aa60a1f2181b6b33bd4c4439ee296b51de2356bdf0280a22786e1946f845318d",
   "macos_runtime": "Electron 41.0.3 darwin-arm64 (official release), ad-hoc signed with rcodesign 0.29.0, not notarized",
   "macos_minimum_version": "12.0 (macOS Monterey or newer)",
   "macos_architecture": "Apple Silicon arm64 only",
