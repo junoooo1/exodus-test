@@ -29,11 +29,24 @@ function copySimSources() {
 
 function patchMain() {
   let s = fs.readFileSync(MAIN, 'utf8');
+  let changed = false;
   const marker = 'require("./sim-main.js");';
   if (!s.startsWith(marker)) {
     s = marker + '\n' + s;
-    fs.writeFileSync(MAIN, s, 'utf8');
+    changed = true;
   }
+  // Exodus Test: the auto-updater relaunches the updated app with --updated.
+  // The native production build rejects unknown argv flags and exits, so add
+  // "updated" to the native whitelist (v1.2.0 clients relaunch this way).
+  const whitelistNeedle = 'const e=["_","datadir","debug","disable-gpu","p"];';
+  const whitelistPatched = 'const e=["_","datadir","debug","disable-gpu","p","updated"];';
+  if (s.includes(whitelistNeedle)) {
+    s = s.replace(whitelistNeedle, whitelistPatched);
+    changed = true;
+  } else if (!s.includes(whitelistPatched)) {
+    throw new Error('Main argv whitelist hook not found; refusing to build an app that cannot handle --updated');
+  }
+  if (changed) fs.writeFileSync(MAIN, s, 'utf8');
 }
 
 function patchBundle() {
@@ -197,6 +210,69 @@ function patchBundle() {
     changed = true;
   }
 
+  // Buy/Sell simulation:
+  // - The native availability hook is neutralized so the simulated Buy/Sell
+  //   page never shows the "not available in your location" alert/modal
+  //   (geo/country/provider gating). Buy/Sell stays fully accessible.
+  // - The fiatRamp redux event reducers ignore empty/invalid payloads (the
+  //   native plugin starts with empty data and background monitors can reset
+  //   slices) and only accept valid simulated state.
+  // - The native fiat plugin's atom observers and load() promise are disabled
+  //   so the real remote fiat service can never overwrite the simulation.
+  const fiatPatches = [
+    {
+      name: 'fiat availability hook (remove location alert)',
+      marker: '/*EXODUS_TEST_FIAT_AVAILABLE*/',
+      find: 't.default=(({type:e})=>{const{countryCode:t}=Object(a.useSelector)(o.default.geolocation.data),r=Object(a.useSelector)(o.default.fiatRamp.countryData),c=Object(a.useSelector)(o.default.fiatRamp.isOn),l=Object(a.useSelector)(o.default.fiatRamp.loaded),u=Object(a.useSelector)(o.default.fiatRamp.userData),d=l&&u.authenticated;return{...(({countryCode:e,countries:t,isLoading:r,isOn:a,type:o})=>{const c=r,l=Boolean(null==t?void 0:t[e]),u={},{[n.ORDER_TYPES.buy]:d,[n.ORDER_TYPES.sell]:p}=Object(s.default)(),f=c?void 0:d&&l&&a?void 0:i.geo_disabled,h=c?void 0:p&&l&&a?void 0:i.geo_disabled,m=o===n.ORDER_TYPES.buy,y=o===n.ORDER_TYPES.sell,g=m?f:y?h:void 0;return g&&(u[n.ORDER_TYPES.buy]=!f,u[n.ORDER_TYPES.sell]=!h),{disableType:g,state:u}})({countryCode:t,countries:r,isLoading:!d,isOn:c,type:e}),isLoading:!d}})',
+      replace: 't.default=(({type:e})=>{const t={};return t[n.ORDER_TYPES.buy]=!0,t[n.ORDER_TYPES.sell]=!0,{disableType:void 0,state:t,isLoading:!1}/*EXODUS_TEST_FIAT_AVAILABLE*/})'
+    },
+    {
+      name: 'fiatAssets event reducer guard',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:ASSETS*/',
+      find: 'fiatAssets:(e,t)=>({...e,assets:{...e.assets,data:null!=t?t:{},loaded:Boolean(t)}})',
+      replace: 'fiatAssets:(e,t)=>t&&"object"==typeof t&&!Array.isArray(t)&&Object.keys(t).length?{...e,assets:{...e.assets,data:t,loaded:!0}}:e/*EXODUS_TEST_FIAT_GUARD:ASSETS*/'
+    },
+    {
+      name: 'fiatConfig event reducer guard',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:CONFIG*/',
+      find: 'fiatConfig:(e,t)=>({...e,config:{...e.config,data:null!=t?t:{},loaded:Boolean(t)}})',
+      replace: 'fiatConfig:(e,t)=>t&&"object"==typeof t&&!Array.isArray(t)&&Object.keys(t).length?{...e,config:{...e.config,data:t,loaded:!0}}:e/*EXODUS_TEST_FIAT_GUARD:CONFIG*/'
+    },
+    {
+      name: 'fiatCountries event reducer guard',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:COUNTRIES*/',
+      find: 'fiatCountries:(e,t)=>({...e,countries:{...e.countries,data:null!=t?t:{},loaded:Boolean(t)}})',
+      replace: 'fiatCountries:(e,t)=>t&&"object"==typeof t&&!Array.isArray(t)&&Object.keys(t).length?{...e,countries:{...e.countries,data:t,loaded:!0}}:e/*EXODUS_TEST_FIAT_GUARD:COUNTRIES*/'
+    },
+    {
+      name: 'fiatOrders event reducer guard',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:ORDERS*/',
+      find: 'fiatOrders:(e,t)=>({...e,orders:{...e.orders,data:t instanceof i.FiatOrderSet?t:i.FiatOrderSet.fromArray(Array.isArray(t)?t:[]),loaded:!0}})',
+      replace: 'fiatOrders:(e,t)=>t instanceof i.FiatOrderSet||Array.isArray(t)&&t.length?{...e,orders:{...e.orders,data:t instanceof i.FiatOrderSet?t:i.FiatOrderSet.fromArray(t),loaded:!0}}:e/*EXODUS_TEST_FIAT_GUARD:ORDERS*/'
+    },
+    {
+      name: 'fiatUser event reducer guard',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:USER*/',
+      find: 'fiatUser:(e,t)=>({...e,user:{...e.user,data:null!=t?t:{authenticated:!1,kyc:{}},loaded:Boolean(t)}})',
+      replace: 'fiatUser:(e,t)=>t&&"object"==typeof t&&!Array.isArray(t)&&!0===t.authenticated&&t.kyc&&!0===t.kyc.moonpay?{...e,user:{...e.user,data:t,loaded:!0}}:e/*EXODUS_TEST_FIAT_GUARD:USER*/'
+    },
+    {
+      name: 'fiat plugin atom observers',
+      marker: '/*EXODUS_TEST_FIAT_GUARD:NO_ATOM_OBSERVERS*/',
+      find: 'const d=[Object(n.createAtomObserver)({atom:a,port:u,event:"fiatAssets"}),Object(n.createAtomObserver)({atom:o,port:u,event:"fiatCountries"}),Object(n.createAtomObserver)({atom:i,port:u,event:"fiatHiddenFailedOrderNotifications"}),Object(n.createAtomObserver)({atom:c,port:u,event:"fiatOrders"}),Object(n.createAtomObserver)({atom:l,port:u,event:"fiatUser"}),Object(n.createAtomObserver)({atom:s,port:u,event:"fiatConfig"})];',
+      replace: 'const d=[];/*EXODUS_TEST_FIAT_GUARD:NO_ATOM_OBSERVERS*/'
+    }
+  ];
+  for (const p of fiatPatches) {
+    if (s.includes(p.marker)) continue;
+    const parts = s.split(p.find);
+    if (parts.length !== 2) {
+      throw new Error(`Buy/Sell patch "${p.name}" target found ${parts.length - 1} times`);
+    }
+    s = parts.join(p.replace);
+    changed = true;
+  }
+
   if (changed) fs.writeFileSync(UI_BUNDLE, s, 'utf8');
 }
 
@@ -249,12 +325,14 @@ function main() {
   const manifest = {
     patchedAt: new Date().toISOString(),
     files: {
-      'src/app/main/index.js': { sha256: hash(MAIN), change: 'prepends sim-main.js require' },
+      'src/app/main/index.js': { sha256: hash(MAIN), change: 'prepends sim-main.js require; allows the --updated relaunch flag' },
       'src/static/exodus-prod.html': { sha256: hash(HTML), change: 'loads sim.css and sim.js' },
       'package.json': { sha256: hash(PKG), change: 'renames product to Exodus Test' }
     },
     added: [
       'src/app/main/sim-main.js',
+      'src/app/main/sim-updater.js',
+      'src/app/main/app-version.json',
       'src/static/sim/sim.css',
       'src/static/sim/sim.js'
     ]

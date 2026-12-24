@@ -1,4 +1,23 @@
 'use strict';
+
+/*
+ * Builds and publishes a multi-platform Exodus Test release.
+ *
+ * Artifacts:
+ *   dist/ExodusTest-Setup.exe                    Windows x64 installer (existing)
+ *   dist/ExodusTest-<version>-arm64-mac.zip      Apple Silicon app bundle
+ *   dist/update-feed.json                        Update feed for the in-app updater
+ *   dist/SHASUMS256.txt                          Checksums for all published assets
+ *
+ * The feed keeps the top-level "asset" (Windows installer) so v1.2.0 clients
+ * keep updating, and adds an "assets" map keyed by platform (win32-x64,
+ * darwin-arm64).
+ *
+ * Usage:
+ *   node tools/publish-update.js [--version 1.3.0] [--notes "text" | --notes-file NOTES.md]
+ *                                [--skip-build] [--publish]
+ */
+
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -7,12 +26,20 @@ const { spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const VERSION_FILE = path.join(ROOT, 'sim-source', 'src', 'app', 'main', 'app-version.json');
+const PACKAGE_FILE = path.join(ROOT, 'package.json');
 const DIST = path.join(ROOT, 'dist');
 const SETUP = path.join(DIST, 'ExodusTest-Setup.exe');
 const FEED = path.join(DIST, 'update-feed.json');
+const SHASUMS = path.join(DIST, 'SHASUMS256.txt');
 const MANIFEST = path.join(ROOT, 'installer', 'release-manifest.json');
+const PAYLOAD_ZIP = path.join(ROOT, 'installer', '.build', 'payload.zip');
+
+const WINDOWS_ASSET_NAME = 'ExodusTest-Setup.exe';
+const MAC_ASSET_NAME = 'ExodusTest-arm64-mac.zip';
+const PUBLISHED_NAMES = [WINDOWS_ASSET_NAME, MAC_ASSET_NAME, 'update-feed.json', 'SHASUMS256.txt'];
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+function writeJson(file, value) { fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n'); }
 function sha256(file) {
   const h = crypto.createHash('sha256');
   h.update(fs.readFileSync(file));
@@ -20,6 +47,7 @@ function sha256(file) {
 }
 function run(cmd, args, opts) {
   const r = spawnSync(cmd, args, { stdio: 'inherit', cwd: ROOT, shell: false, ...(opts || {}) });
+  if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(cmd + ' ' + args.join(' ') + ' failed with ' + r.status);
 }
 function arg(name) {
@@ -108,55 +136,125 @@ function uploadAsset(uploadUrl, token, filePath, name, contentType) {
   });
 }
 
+function noteBullets(text, fallback) {
+  const lines = String(text || '').split(/\r?\n/);
+  const bullets = [];
+  for (const line of lines) {
+    const m = line.trim().match(/^[-*]\s+(.+)$/);
+    if (!m) continue;
+    let s = m[1].replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
+    if (!s) continue;
+    if (s.length > 240) s = s.slice(0, 237) + '...';
+    bullets.push(s);
+    if (bullets.length >= 12) break;
+  }
+  return bullets.length ? bullets : [fallback];
+}
+
 async function main() {
   const verFile = readJson(VERSION_FILE);
   const version = String(arg('--version') || verFile.version || '').trim();
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid version: ' + version);
   const tag = 'v' + version;
   const repo = String(verFile.repo || 'junoooo1/exodus-test');
-  const notes = has('--notes') ? String(arg('--notes') || '') : '';
+
+  const notesFile = arg('--notes-file');
+  const notesArg = has('--notes') ? String(arg('--notes') || '') : '';
+  let notesBody = notesArg;
+  if (notesFile) {
+    if (!fs.existsSync(notesFile)) throw new Error('Notes file not found: ' + notesFile);
+    notesBody = fs.readFileSync(notesFile, 'utf8').trim();
+  }
+  if (!notesBody) notesBody = 'Exodus Test ' + tag;
+
+  // Sync the version across the app metadata before building so the copied
+  // app, Windows installer, mac bundle and manifest all agree.
+  verFile.version = version;
+  writeJson(VERSION_FILE, verFile);
+  const pkg = readJson(PACKAGE_FILE);
+  if (pkg.version !== version) { pkg.version = version; writeJson(PACKAGE_FILE, pkg); }
+
+  const macZipName = `ExodusTest-${version}-arm64-mac.zip`;
+  const macZip = path.join(DIST, macZipName);
 
   if (!has('--skip-build')) {
     run('node', ['tools/patch-copy.js']);
     run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'installer\\build.ps1']);
+    run('node', ['tools/build-mac.js', '--version', version, '--skip-patch']);
   }
-  if (!fs.existsSync(SETUP)) throw new Error('Missing setup: ' + SETUP);
+  if (!fs.existsSync(SETUP)) throw new Error('Missing Windows setup: ' + SETUP);
+  if (!fs.existsSync(macZip)) throw new Error('Missing macOS zip: ' + macZip);
 
-  const stat = fs.statSync(SETUP);
-  const digest = sha256(SETUP);
+  const setupSize = fs.statSync(SETUP).size;
+  const setupSha = sha256(SETUP);
+  const macSize = fs.statSync(macZip).size;
+  const macSha = sha256(macZip);
+
+  const winAsset = {
+    name: WINDOWS_ASSET_NAME,
+    url: 'https://github.com/' + repo + '/releases/download/' + tag + '/' + WINDOWS_ASSET_NAME,
+    sha256: setupSha,
+    size: setupSize
+  };
+  const macAsset = {
+    name: MAC_ASSET_NAME,
+    url: 'https://github.com/' + repo + '/releases/download/' + tag + '/' + MAC_ASSET_NAME,
+    sha256: macSha,
+    size: macSize
+  };
   const feed = {
     name: 'Exodus Test',
     version,
     tag,
-    notes: notes ? [notes] : ['Exodus Test ' + tag],
+    notes: noteBullets(notesBody, 'Exodus Test ' + tag),
     publishedAt: new Date().toISOString(),
-    asset: {
-      name: 'ExodusTest-Setup.exe',
-      url: 'https://github.com/' + repo + '/releases/download/' + tag + '/ExodusTest-Setup.exe',
-      sha256: digest,
-      size: stat.size
+    // Legacy single-asset field kept for v1.2.0 Windows clients.
+    asset: winAsset,
+    assets: {
+      'win32-x64': winAsset,
+      'darwin-arm64': macAsset
     }
   };
   fs.mkdirSync(DIST, { recursive: true });
-  fs.writeFileSync(FEED, JSON.stringify(feed, null, 2) + '\n');
+  writeJson(FEED, feed);
+  const feedSize = fs.statSync(FEED).size;
+  const feedSha = sha256(FEED);
+
+  const shasums = [
+    `${setupSha} *${WINDOWS_ASSET_NAME}`,
+    `${macSha} *${MAC_ASSET_NAME}`,
+    `${feedSha} *update-feed.json`
+  ].join('\n') + '\n';
+  fs.writeFileSync(SHASUMS, shasums, 'utf8');
+
   console.log('Feed written:', FEED);
   console.log('Version:', version);
-  console.log('SHA256:', digest);
-  console.log('Size:', stat.size);
+  console.log('Windows:', WINDOWS_ASSET_NAME, setupSize, setupSha);
+  console.log('macOS:  ', MAC_ASSET_NAME, '<-', macZipName, macSize, macSha);
+  console.log('Feed:   ', feedSize, feedSha);
 
-  verFile.version = version;
-  fs.writeFileSync(VERSION_FILE, JSON.stringify(verFile, null, 2) + '\n');
   if (fs.existsSync(MANIFEST)) {
     const manifest = readJson(MANIFEST);
     manifest.version = version;
     manifest.release_tag = tag;
-    manifest.asset_size_bytes = stat.size;
-    manifest.asset_sha256 = digest;
-    fs.writeFileSync(MANIFEST, JSON.stringify(manifest, null, 2) + '\n');
+    manifest.asset = WINDOWS_ASSET_NAME;
+    manifest.asset_size_bytes = setupSize;
+    manifest.asset_sha256 = setupSha;
+    manifest.macos_asset = MAC_ASSET_NAME;
+    manifest.macos_source_zip = macZipName;
+    manifest.macos_asset_size_bytes = macSize;
+    manifest.macos_asset_sha256 = macSha;
+    manifest.macos_runtime = 'Electron 41.0.3 darwin-arm64 (official release), ad-hoc signed with rcodesign 0.29.0, not notarized';
+    if (fs.existsSync(PAYLOAD_ZIP)) {
+      manifest.embedded_payload_zip_size_bytes = fs.statSync(PAYLOAD_ZIP).size;
+      manifest.embedded_payload_zip_sha256 = sha256(PAYLOAD_ZIP);
+    }
+    writeJson(MANIFEST, manifest);
+    console.log('Manifest updated:', MANIFEST);
   }
 
   if (!has('--publish')) {
-    console.log('Dry run complete. Re-run with --publish to create/update GitHub release.');
+    console.log('Dry run complete. Re-run with --publish to create/update the GitHub release.');
     return;
   }
 
@@ -166,12 +264,16 @@ async function main() {
   try {
     release = (await httpsJson('GET', api + '/releases/tags/' + encodeURIComponent(tag), token)).json;
     console.log('Found existing release', tag);
+    if (notesFile || notesArg) {
+      release = (await httpsJson('PATCH', api + '/releases/' + release.id, token, { body: notesBody })).json;
+      console.log('Updated existing release notes');
+    }
   } catch (e) {
     if (e.status !== 404) throw e;
     release = (await httpsJson('POST', api + '/releases', token, {
       tag_name: tag,
       name: 'Exodus Test ' + tag,
-      body: notes || ('Exodus Test ' + tag + '\n\nAutomatic in-app update.'),
+      body: notesBody,
       draft: false,
       prerelease: false
     })).json;
@@ -180,15 +282,19 @@ async function main() {
 
   const assets = (await httpsJson('GET', api + '/releases/' + release.id + '/assets?per_page=100', token)).json || [];
   for (const a of assets) {
-    if (a.name === 'ExodusTest-Setup.exe' || a.name === 'update-feed.json') {
+    if (PUBLISHED_NAMES.includes(a.name)) {
       await httpsJson('DELETE', api + '/releases/assets/' + a.id, token);
       console.log('Deleted old asset', a.name);
     }
   }
-  console.log('Uploading ExodusTest-Setup.exe...');
-  await uploadAsset(release.upload_url, token, SETUP, 'ExodusTest-Setup.exe', 'application/octet-stream');
+  console.log('Uploading ' + WINDOWS_ASSET_NAME + '...');
+  await uploadAsset(release.upload_url, token, SETUP, WINDOWS_ASSET_NAME, 'application/octet-stream');
+  console.log('Uploading ' + MAC_ASSET_NAME + '...');
+  await uploadAsset(release.upload_url, token, macZip, MAC_ASSET_NAME, 'application/octet-stream');
   console.log('Uploading update-feed.json...');
   await uploadAsset(release.upload_url, token, FEED, 'update-feed.json', 'application/json');
+  console.log('Uploading SHASUMS256.txt...');
+  await uploadAsset(release.upload_url, token, SHASUMS, 'SHASUMS256.txt', 'text/plain');
   console.log('Published:', release.html_url);
 }
 

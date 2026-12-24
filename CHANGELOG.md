@@ -1,8 +1,50 @@
 # Changelog
 
-## Unreleased (after v1.1.0)
+## v1.3.1 - 2026-12-24
 
 ### Added
+- **Buy max 29,850.00 USD with live converted local limits:** every Buy/Sell fiat currency (42 codes) uses the converted limit from live USD rates (for example EUR ~27,954, GBP ~23,407, SEK ~313,821 at current rates). Rates come from `open.er-api.com`, are cached in `exodus-sim/fiat-fx.json`, refresh on launch, on focus and every 30 minutes, and push a live update that recalculates and republishes the fiat assets and limits. Sell keeps converted 20 / 8,000 USD limits.
+- **Every Exodus asset and currency in simulated Buy/Sell:** all 196 non-testnet native crypto assets and 42 fiat currencies are offered with live or deterministic fallback prices, provider limits and local-currency quotes.
+- **In-app GitHub token box:** the Exodus Test People card can save a fine-grained token locally (`exodus-sim/github-token.txt`), test it, clear it and publish immediately, with live sync pills (`GitHub connected`, `GitHub token rejected`, `GitHub token saved`, `GitHub not connected`) and diagnostics (auth source, token file, address count, registry copy).
+- **Unknown-recipient warning:** native Send now warns when the target address is neither your own nor a registered Exodus Test peer, instead of silently saving locally and showing `Sent!`; failed peer delivery is also reported instead of claimed as sent.
+
+### Fixed
+- **Windows ↔ Mac peer sending:** all extracted receive addresses are published to the private registry `junoooo1/exodus-test-registry` (when a token is available) and the registry is refreshed on launch, focus and timers, so a Windows profile and a Mac profile resolve each other as registered peers and deliver transfers.
+- **macOS Command Line Developer Tools prompt:** the macOS build no longer calls `git credential fill` or `/usr/bin/git` when resolving GitHub auth; it uses the saved/env token only.
+- **Fiat location alert removed:** the "Buying and selling crypto isn't available in your location" alert/modal and the custom Close pill (`#xt-fiat-close`) are gone; Buy/Sell opens directly in any location.
+- **More reliable peer publishing:** token saves probe GitHub auth, publish errors surface cleanly, and an update with newly extracted addresses auto-publishes once a token is saved.
+
+### Changed
+- **Simulated Buy/Sell model:** Buy credits the simulated crypto holding; Sell removes simulated crypto and credits simulated USD cash. Nothing is signed, broadcast or paid for real.
+- **Updater/feed compatibility kept:** v1.3.0 clients on Windows and macOS auto-update to v1.3.1 with data, settings and `--datadir` preserved. Staking is still pending.
+
+### Notes
+- Simulation only. Never enter a real seed phrase, recovery words or real password; never reuse a high-privilege GitHub token (use a fine-grained token limited to `junoooo1/exodus-test-registry` with Contents: Read and write).
+
+## v1.3.0 - 2026-12-24
+
+- **macOS Apple Silicon (arm64) build added:** macOS arm64 app on Electron 41.0.3; ad-hoc signed, not notarized; requires macOS 12+. Data paths default to `~/Library/Application Support/ExodusTest/userData`. `Cmd+K` opens Studio on macOS. Automatic cross-platform updates (Windows + macOS) download, verify SHA-256, install and keep your data.
+- **Windows updater fixed:** sim-updater.js now loaded eagerly in sim-main.js before native Module._resolveFilename hardening (v1.2.0's lazy require never initialized). `relaunchArgs` variable-shadowing bug fixed. `--updated` flag added to native whitelist.
+- **macOS default data folder and Cmd+K:** Finder-launched macOS uses `~/Library/Application Support/ExodusTest/userData`. Cmd+K opens Studio when toggleStudio is left at Insert; hints show `⌘ + K`. LaunchServices `-psn_*` args are ignored.
+- **Non-original portfolio deletion:** Portfolio Settings now let you delete any non-original portfolio; the original stays protected.
+- **Send fake crypto to other users:** paste a profile's receive address into the native Send flow; the sender sees `Sending <amount> <TICKER> to <address>` for ~2 seconds, then `Sent!`. The recipient gets fake coins ~2 seconds later with the native `Receiving...` toast and 60-second pending flow. Same address shows the own-address warning.
+- **Private hashed peer registry:** each profile publishes one-way SHA-256 hashes of supported receive addresses to the shared local relay and (when enabled) the private GitHub registry `junoooo1/exodus-test-registry`; raw addresses stay in local `identity.json` and are never uploaded.
+- **Incoming peer transfers show sender's real address:** notifications, history and transaction details show the sender's raw address, never the display name; personal notes stay plain.
+- **Live network fees normalized:** inflated bundled fee baselines (Ethereum ×0.06, BNB Smart Chain ×0.015, Arbitrum One ×0.2, Rootstock ×0.25, Bitcoin family ×0.08, Tron energy ×0.1) are scaled once; combined multi-network assets resolve to a real underlying fee estimator; fallback fee is `0.000001` of the fee currency.
+- **More reliable receive-address extraction:** extraction retries while native providers warm up, works with late-loading wallet accounts; bounded diagnostics only, no addresses recorded.
+- **Exodus Test People card:** edit your display name, copy your own receive address, see tracked users with channel/badges, refresh the registry manually and manually.
+- **Simulation-only:** staking is still pending and was not fixed in this release.
+
+### Notes
+- v1.2.0 users: v1.2.0's updater module never initialized, so it cannot auto-update to v1.3.0. Download and run the v1.3.0 `ExodusTest-Setup.exe` once; your existing data is kept. After that, automatic updates work normally.
+
+## v1.2.0 - 2026-12-23
+
+### Added
+- **Automatic updater added:** Exodus Test now checks for updates automatically, downloads the new version, and installs it automatically (no update button). Your portfolios, balances, history, and local data are preserved during updates.
+- **Portfolio / delete fixes:** non-original portfolios can now be deleted from Portfolio Settings as requested; the original Exodus portfolio remains protected and cannot be deleted.
+- **Existing fixes kept intact:** native send/receive flow, portfolio/history behavior, and local simulation data remain intact.
+- **Private hashed peer registry:** each profile publishes one-way SHA-256 address hashes to the shared local relay and the private GitHub registry; raw addresses stay in `identity.json` and are never uploaded.
 - **Peer sends inside the native Send flow:** paste another Exodus Test profile's receive address into the native Send address field and confirm; the fake coins are delivered to that profile. Send stays the original address-only Exodus flow — no separate peer/send screen and no custom hint.
 - **Native sending screen + realistic timing:** confirming a simulated send shows the real native `Sending <amount> <TICKER> to <address>` screen (spinner, confirm overlay dismissed) for about 2 seconds before the original `Sent!` dialog. Recipient delivery starts about 2 seconds after the sender's transaction is sent, with deferred delivery timers for both the local relay and the private GitHub registry.
 - **Exodus Test People card (Insert panel):** edit your display name, copy your peer ID and own receive address, see tracked users with their channel/badges, view sync status and refresh the registry manually.
@@ -29,6 +71,7 @@
 - Simulation only. Peer transfers only move fake balances between Exodus Test profiles; nothing is signed or broadcast to a blockchain.
 - The private registry repository must stay private. Raw receive addresses are never written there in plaintext; transfers carry hashes, a recipient proof and the sealed sender-address envelope.
 - Not affiliated with Exodus.
+- The installer is unsigned (SmartScreen may warn). Verify SHA-256 from the release/manifest before running.
 
 ## v1.1.0 - 2026-12-22
 

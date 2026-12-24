@@ -5064,47 +5064,6 @@ body.sim-eth-funded [class*="ErrorAlertBox_"] {
 }
 .xt-tx-pip--sell { background: #4a1f25; color: #ff9aa4; }
 
-.xt-fiat-close {
-  position: fixed;
-  top: 74px;
-  right: 18px;
-  z-index: 2147482300;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 34px;
-  padding: 0 14px 0 11px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(28, 30, 34, 0.92);
-  color: #f2f4f7;
-  font-family: "Roboto", system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1;
-  cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
-  backdrop-filter: blur(10px);
-  transition: background 120ms ease, border-color 120ms ease;
-}
-.xt-fiat-close:hover {
-  background: rgba(44, 47, 54, 0.96);
-  border-color: rgba(255, 255, 255, 0.28);
-}
-.xt-fiat-close:focus-visible {
-  outline: 2px solid #8f84ff;
-  outline-offset: 2px;
-}
-.xt-fiat-close__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-}
-.xt-fiat-close__icon .xt-ico { width: 14px; height: 14px; }
-.xt-fiat-close[hidden] { display: none !important; }
-
 .xt-fiat-modal {
   position: fixed;
   inset: 0;
@@ -5952,6 +5911,33 @@ body.sim-eth-funded [class*="ErrorAlertBox_"] {
 }
 .xt-peer-address.is-empty { color: #6d7789; font-family: inherit; font-style: italic; }
 .xt-peer-copy-btn { flex: 0 0 auto; height: 32px; }
+.xt-peer-token-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 9px;
+  border-top: 1px solid #1e2632;
+}
+.xt-peer-token-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.xt-peer-token-input {
+  flex: 1 1 190px;
+  min-width: 0;
+  height: 32px;
+  font-family: var(--xt-mono, "SFMono-Regular", Consolas, monospace);
+  font-size: 11px;
+}
+.xt-peer-token-row .xt-btn { flex: 0 0 auto; height: 32px; }
+.xt-peer-token-hint {
+  font-size: 10px;
+  line-height: 1.45;
+  color: #7f899b;
+}
+.xt-peer-sync-btns {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .xt-peer-sync-row {
   display: flex;
   align-items: flex-start;

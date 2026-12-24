@@ -17,6 +17,7 @@ ISOLATED-COPY.json
 PATCHES.json
 dist/
 installer/.build/
+build-cache/
 *.zip
 
 # Local simulation data / backups

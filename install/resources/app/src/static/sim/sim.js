@@ -320,6 +320,21 @@
     quickReceive: 'Ctrl+Shift+KeyR', quickSend: '', confirmPending: 'Ctrl+Shift+KeyD',
     openBalances: '', openOverview: ''
   };
+
+  // MacBook keyboards have no Insert key, so macOS also accepts Cmd+K for
+  // opening / closing Simulation Studio when toggleStudio is left at Insert.
+  function isMacPlatform() {
+    try {
+      if (SIM && SIM.platform) return SIM.platform === 'darwin';
+      var nav = typeof navigator !== 'undefined' ? navigator : null;
+      if (!nav) return false;
+      var p = nav.platform || (nav.userAgentData && nav.userAgentData.platform) || '';
+      if (/mac/i.test(p)) return true;
+      var ua = nav.userAgent || '';
+      return /Macintosh|Mac OS X/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua);
+    } catch (e) { return false; }
+  }
+  var MAC_TOGGLE_FALLBACK = isMacPlatform();
   var KEYBIND_CASH_AMOUNT_KEY = 'exodusTest.quickAddAmount.v1';
   var KEYBIND_TARGET_KEY = 'exodusTest.quickAddTarget.v1';
   // Preset chips for convenience; the editor accepts any USD amount now.
@@ -2669,6 +2684,12 @@
     if (!update) return;
     var st = String(update.state || '');
     var ver = String(update.latestVersion || update.version || '');
+    // One-time notice after an automatic update relaunched the app.
+    if (update.justUpdated && !SIM._justUpdatedShown) {
+      SIM._justUpdatedShown = true;
+      var shownVer = String(update.justUpdatedVersion || update.version || '');
+      showPeerNotice('Exodus Test updated', 'Version ' + shownVer + ' is installed. Your portfolio data was kept.', false);
+    }
     var key = st + '|' + ver + '|' + String(update.downloadedBytes || 0);
     if (SIM._updateNoticeKey === key) return;
     // Only announce meaningful transitions (automatic, no buttons).
@@ -2746,7 +2767,7 @@
     SIM.peerCard.msgTimer = setTimeout(function () {
       SIM.peerCard.msgTimer = null;
       try { setPeerCardMessage('', false); } catch (e) { /* ignore */ }
-    }, isError ? 6000 : 4000);
+    }, isError ? 10000 : 5000);
   }
 
   // Peer records and identity snapshots split addresses by native portfolio
@@ -2908,6 +2929,89 @@
     });
   }
 
+  function savePeerToken() {
+    var els = SIM.addEls;
+    if (!els || !els.peerTokenInput || SIM.peerCard.busy) return;
+    var token = String(els.peerTokenInput.value || '').trim();
+    if (!token) {
+      setPeerCardMessage('Paste a GitHub token first.', true);
+      return;
+    }
+    SIM.peerCard.busy = true;
+    if (els.peerTokenSaveBtn) { els.peerTokenSaveBtn.disabled = true; els.peerTokenSaveBtn.textContent = 'Saving\u2026'; }
+    setPeerCardMessage('Checking the token with GitHub\u2026', false);
+    simAction('saveGithubToken', { token: token }).then(function (res) {
+      SIM.peerCard.busy = false;
+      if (els.peerTokenSaveBtn) { els.peerTokenSaveBtn.disabled = false; els.peerTokenSaveBtn.textContent = 'Save Token'; }
+      if (els.peerTokenInput) els.peerTokenInput.value = '';
+      if (res && res.network) applyNetwork(res.network);
+      var allOk = !!(res && res.ok && res.published);
+      var msg = (res && (res.notice || res.error)) || 'Could not save the token.';
+      if (res && res.ok && res.auth && !res.auth.ok && res.auth.error) msg = 'Token saved, but GitHub rejected it: ' + res.auth.error;
+      setPeerCardMessage(msg, !allOk);
+      renderPeerCard();
+    });
+  }
+
+  function testPeerToken() {
+    var els = SIM.addEls;
+    if (!els || !els.peerTokenTestBtn || SIM.peerCard.busy) return;
+    SIM.peerCard.busy = true;
+    els.peerTokenTestBtn.disabled = true;
+    els.peerTokenTestBtn.textContent = 'Testing\u2026';
+    setPeerCardMessage('Testing the GitHub token\u2026', false);
+    simAction('testGithubAuth', {}).then(function (res) {
+      SIM.peerCard.busy = false;
+      els.peerTokenTestBtn.disabled = false;
+      els.peerTokenTestBtn.textContent = 'Test';
+      if (res && res.network) applyNetwork(res.network);
+      if (res && res.ok) {
+        setPeerCardMessage('GitHub token works: @' + (res.login || 'user') + ' can write to ' + (res.repo || 'the registry') + '.', false);
+      } else {
+        setPeerCardMessage((res && res.error) || 'GitHub token check failed.', true);
+      }
+      renderPeerCard();
+    });
+  }
+
+  function clearPeerToken() {
+    var els = SIM.addEls;
+    if (!els || !els.peerTokenClearBtn || SIM.peerCard.busy) return;
+    SIM.peerCard.busy = true;
+    els.peerTokenClearBtn.disabled = true;
+    simAction('clearGithubToken', {}).then(function (res) {
+      SIM.peerCard.busy = false;
+      els.peerTokenClearBtn.disabled = false;
+      if (els.peerTokenInput) els.peerTokenInput.value = '';
+      if (res && res.network) applyNetwork(res.network);
+      setPeerCardMessage(res && res.ok ? 'Saved GitHub token removed from this computer.' : 'Could not remove the saved token.', !(res && res.ok));
+      renderPeerCard();
+    });
+  }
+
+  function publishPeerNetwork() {
+    var els = SIM.addEls;
+    if (!els || SIM.peerCard.busy) return;
+    try { ensureIdentityExtraction(); } catch (eExtract) { /* ignore */ }
+    SIM.peerCard.busy = true;
+    if (els.peerPublishBtn) { els.peerPublishBtn.disabled = true; els.peerPublishBtn.textContent = 'Publishing\u2026'; }
+    if (els.peerRefreshBtn) els.peerRefreshBtn.disabled = true;
+    setPeerCardMessage('Publishing all receive addresses to the private registry\u2026', false);
+    simAction('publishNow', {}).then(function (res) {
+      SIM.peerCard.busy = false;
+      if (els.peerPublishBtn) { els.peerPublishBtn.disabled = false; els.peerPublishBtn.textContent = 'Publish Now'; }
+      if (els.peerRefreshBtn) els.peerRefreshBtn.disabled = false;
+      if (res && res.network) applyNetwork(res.network);
+      if (res && res.ok && res.published) {
+        var sync = (res.network && res.network.sync) || {};
+        setPeerCardMessage('Published ' + (Number(sync.addressCount) || 0) + ' receive addresses from this computer to ' + (sync.repo || 'the private registry') + '.', false);
+      } else {
+        setPeerCardMessage((res && res.error) || 'Publishing failed.', true);
+      }
+      renderPeerCard();
+    });
+  }
+
   function renderPeerCard() {
     var els = SIM.addEls;
     if (!els || !els.peerCard) return;
@@ -2929,6 +3033,10 @@
       }
     }
     if (els.peerNameSaveBtn) els.peerNameSaveBtn.disabled = !identity || SIM.peerCard.busy;
+    if (els.peerTokenSaveBtn) els.peerTokenSaveBtn.disabled = !!SIM.peerCard.busy;
+    if (els.peerTokenTestBtn) els.peerTokenTestBtn.disabled = !!SIM.peerCard.busy || !sync.enabled;
+    if (els.peerTokenClearBtn) els.peerTokenClearBtn.disabled = !!SIM.peerCard.busy || !sync.tokenFilePresent;
+    if (els.peerPublishBtn) els.peerPublishBtn.disabled = !!SIM.peerCard.busy || !sync.enabled || !identity;
     if (els.peerOwnAvatar) els.peerOwnAvatar.textContent = peerInitials(identity ? identity.name : '');
     if (els.peerIdText) els.peerIdText.textContent = identity ? identity.peerId : '\u2014';
     if (els.peerIdCopyBtn) els.peerIdCopyBtn.disabled = !identity;
@@ -2940,8 +3048,10 @@
         return h('span', { class: 'xt-peer-pill' + (tone ? ' is-' + tone : '') }, text);
       };
       if (!sync.enabled) els.peerSyncPills.appendChild(pill('GitHub off', 'off'));
-      else if (sync.authenticated) els.peerSyncPills.appendChild(pill('GitHub connected', 'ok'));
-      else els.peerSyncPills.appendChild(pill('GitHub read-only', 'warn'));
+      else if (sync.authenticated && sync.authVerified === true) els.peerSyncPills.appendChild(pill('GitHub connected', 'ok'));
+      else if (sync.authenticated && sync.authVerified === false) els.peerSyncPills.appendChild(pill('GitHub token rejected', 'warn'));
+      else if (sync.authenticated) els.peerSyncPills.appendChild(pill('GitHub token saved', 'info'));
+      else els.peerSyncPills.appendChild(pill('GitHub not connected', 'warn'));
       if (sync.refreshing) els.peerSyncPills.appendChild(pill('Refreshing\u2026', 'info'));
       if (sync.publishing) els.peerSyncPills.appendChild(pill('Publishing\u2026', 'info'));
       els.peerSyncPills.appendChild(pill(relay.available ? 'Local relay ready' : 'Local relay unavailable', relay.available ? 'ok' : 'off'));
@@ -2953,11 +3063,34 @@
         els.peerSync.appendChild(h('div', { class: 'xt-peer-sync-line' + (cls ? ' ' + cls : '') }, text));
       };
       if (!sync.enabled) {
-        line('Private GitHub sync is off. Same-PC relay still delivers between profiles on this computer.', 'is-warn');
+        line('Private GitHub sync is off. Same-computer relay still delivers between profiles on this computer.', 'is-warn');
       } else {
-        line('Private registry: ' + (sync.repo || '') + ' @ ' + (sync.branch || 'main') + '.', '');
-        if (!sync.authenticated) {
-          line('No GitHub write access on this PC yet. Add a token or sign in with Git Credential Manager to publish and deliver through GitHub.', 'is-warn');
+        var repo = sync.repo || 'junoooo1/exodus-test-registry';
+        var authSrc = sync.authSource === 'token-file' ? 'saved token on this computer'
+          : sync.authSource === 'env' ? 'environment token'
+          : sync.authSource === 'git-credential' ? 'Git Credential Manager'
+          : 'none';
+        line('Private registry: ' + repo + ' @ ' + (sync.branch || 'main') + '.', '');
+        if (sync.authenticated && sync.authVerified === false) {
+          line('GitHub auth: token present (' + authSrc + ') but GitHub rejected it or it lacks Contents: Read and write access. Replace or fix the token below.', 'is-error');
+        } else if (sync.authenticated) {
+          line('GitHub auth: ' + (sync.authVerified === true ? 'connected and verified' : 'token saved, not verified yet') + ' (' + authSrc + ').', sync.authVerified === true ? '' : 'is-warn');
+        } else {
+          line('GitHub auth: not connected (' + authSrc + ').', 'is-warn');
+          line('Paste a GitHub token below and click Save Token. On a Mac this is the only way to publish; the token is stored only on this computer, and no Terminal or developer tools are opened.', 'is-warn');
+        }
+        line('Token file on this computer: ' + (sync.tokenFilePresent ? 'saved' : 'not saved') +
+          (sync.envTokenPresent ? '; environment token also set' : '') + '.', (sync.tokenFilePresent || sync.envTokenPresent) ? '' : 'is-warn');
+        var addrCount = Number(sync.addressCount) || 0;
+        var portCount = Number(sync.portfolioCount) || 0;
+        line('Your receive addresses on this computer: ' + addrCount + ' across ' + portCount + ' portfolio' + (portCount === 1 ? '' : 's') + '.', addrCount ? '' : 'is-warn');
+        if (sync.lastPublishedAt || sync.publishedHashMatches) {
+          var pubMs = new Date(sync.lastPublishedAt).getTime();
+          line('Registry copy: ' + (sync.publishedHashMatches ? 'published and up to date' : 'published, waiting for update') +
+            (Number.isFinite(pubMs) && pubMs > 0 ? ' (last ' + peerTimeLabel(pubMs) + ')' : '') + '.',
+            sync.publishedHashMatches ? '' : 'is-warn');
+        } else {
+          line('Registry copy: not published from this computer yet.', 'is-warn');
         }
         if (sync.lastRefreshAt) {
           line((sync.lastRefreshOk ? 'Last refresh ' : 'Last refresh failed ') + peerTimeLabel(sync.lastRefreshAt) +
@@ -4558,6 +4691,39 @@
       type: 'button', class: 'xt-btn xt-btn--sm2', id: 'xt-peer-refresh', title: 'Refresh private GitHub registry and local relay now',
       onclick: function (e) { e.preventDefault(); e.stopPropagation(); refreshPeerNetwork(); }
     }, 'Refresh Now');
+    var peerPublishBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2', id: 'xt-peer-publish', title: 'Publish all receive addresses to the private GitHub registry now',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); publishPeerNetwork(); }
+    }, 'Publish Now');
+    var peerTokenInput = h('input', {
+      class: 'xt-input xt-peer-token-input', id: 'xt-peer-token', type: 'password',
+      autocomplete: 'off', spellcheck: false,
+      placeholder: 'Fine-grained GitHub token (Contents: Read and write)',
+      'aria-label': 'GitHub token for the private registry',
+      onkeydown: function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); savePeerToken(); }
+      }
+    });
+    var peerTokenSaveBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--primary xt-btn--sm2', id: 'xt-peer-token-save',
+      title: 'Save the GitHub token on this computer and publish your receive addresses',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); savePeerToken(); }
+    }, 'Save Token');
+    var peerTokenTestBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2', id: 'xt-peer-token-test',
+      title: 'Test the saved GitHub token and registry write access',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); testPeerToken(); }
+    }, 'Test');
+    var peerTokenClearBtn = h('button', {
+      type: 'button', class: 'xt-btn xt-btn--sm2', id: 'xt-peer-token-clear',
+      title: 'Remove the saved GitHub token from this computer',
+      onclick: function (e) { e.preventDefault(); e.stopPropagation(); clearPeerToken(); }
+    }, 'Clear');
+    var peerTokenBox = h('div', { class: 'xt-peer-token-box', id: 'xt-peer-token-box' },
+      h('label', { class: 'xt-mini-label', for: 'xt-peer-token' }, 'GitHub token (private registry \u2014 saved only on this computer)'),
+      h('div', { class: 'xt-peer-token-row' }, peerTokenInput, peerTokenSaveBtn, peerTokenTestBtn, peerTokenClearBtn),
+      h('div', { class: 'xt-peer-token-hint' }, 'Save a fine-grained token once on each computer. It needs Contents: Read and write on the private registry repository (junoooo1/exodus-test-registry). The token is stored locally, never shown again, and is used to publish all of your receive addresses automatically.')
+    );
     var peerCount = h('span', { class: 'xt-count', id: 'xt-peer-count' }, '0');
     var peerPeersList = h('div', { class: 'xt-peer-list', id: 'xt-peer-list' }, '');
     var peerMsg = h('p', { class: 'xt-hint xt-peer-msg', id: 'xt-peer-msg', hidden: true }, '');
@@ -4584,9 +4750,10 @@
           h('label', { class: 'xt-mini-label', for: 'xt-peer-own-account' }, 'Your receive addresses by portfolio (raw + hash published privately)'),
           h('div', { class: 'xt-peer-addr-row' }, peerOwnAccountSel, peerOwnAssetSel, peerOwnAddress, peerOwnCopyBtn)
         ),
+        peerTokenBox,
         h('div', { class: 'xt-peer-sync-row' },
           peerSync,
-          peerRefreshBtn
+          h('div', { class: 'xt-peer-sync-btns' }, peerRefreshBtn, peerPublishBtn)
         )
       ),
       h('p', { class: 'xt-peer-privacy' },
@@ -4767,6 +4934,8 @@
       peerCard: peerCard, peerOwnAvatar: peerOwnAvatar, peerNameInput: peerNameInput, peerNameSaveBtn: peerNameSaveBtn,
       peerIdText: peerIdText, peerIdCopyBtn: peerIdCopyBtn, peerOwnAccountSel: peerOwnAccountSel, peerOwnAssetSel: peerOwnAssetSel, peerOwnAddress: peerOwnAddress,
       peerOwnCopyBtn: peerOwnCopyBtn, peerSyncPills: peerSyncPills, peerSync: peerSync, peerRefreshBtn: peerRefreshBtn,
+      peerPublishBtn: peerPublishBtn, peerTokenInput: peerTokenInput, peerTokenSaveBtn: peerTokenSaveBtn,
+      peerTokenTestBtn: peerTokenTestBtn, peerTokenClearBtn: peerTokenClearBtn,
       peerCount: peerCount, peerPeersList: peerPeersList, peerMsg: peerMsg,
       swapFromSel: swapFromSel, swapToSel: swapToSel, swapFromDot: swapFromDot, swapToDot: swapToDot,
       swapFromBal: swapFromBal, swapToBal: swapToBal, swapFromInput: swapFromInput, swapFromUnit: swapFromUnit,
@@ -7461,6 +7630,10 @@
       var tp = bindingParts(kb.toggleStudio);
       if (tp.length) makeKbdNodes(tp).forEach(function (n) { els.keysHint.appendChild(n); });
       else els.keysHint.appendChild(h('span', { class: 'xt-key-none' }, 'No hotkey'));
+      if (MAC_TOGGLE_FALLBACK && (!kb.toggleStudio || kb.toggleStudio === 'Insert')) {
+        els.keysHint.appendChild(document.createTextNode(' or '));
+        makeKbdNodes(['\u2318', 'K']).forEach(function (n) { els.keysHint.appendChild(n); });
+      }
       els.keysHint.appendChild(document.createTextNode(' open / close \u2022 '));
       els.keysHint.appendChild(h('kbd', null, 'Esc'));
       els.keysHint.appendChild(document.createTextNode(' close'));
@@ -8691,12 +8864,79 @@
 
   var FIAT_POPUP_DELAY_MS = 60000;
   var FIAT_FEE_RATE = 0.0299;
-  var FIAT_FX = { USD: 1, EUR: 0.92, GBP: 0.79 };
-  var FIAT_CODES = ['USD', 'EUR', 'GBP'];
+  // Every fiat currency the native Buy/Sell UI knows, with USD -> local rates
+  // for simulated quotes and provider price maps. These values are fallbacks;
+  // the main process refreshes live rates from open.er-api.com and pushes them
+  // over sim:v2:fx, which updates FIAT_FX in place and republishes the fiat
+  // assets so every limit recalculates in the selected currency.
+  var FIAT_FX = {
+    USD: 1, EUR: 0.9365, GBP: 0.7842, AED: 3.6725, ARS: 1629.22, AUD: 1.5388,
+    BRL: 5.6525, CAD: 1.437, CHF: 0.8659, CLP: 1017.69, CNY: 6.7114, COP: 3479.98,
+    CZK: 22.9166, DKK: 7.0012, GHS: 12.0458, HKD: 7.8358, HUF: 343.32,
+    IDR: 18433.16, ILS: 3.3055, INR: 92.9134, JPY: 161.8149, KRW: 1338.19,
+    MXN: 19.9332, MYR: 4.17, NGN: 1398.92, NOK: 9.9487, NZD: 1.8609, PHP: 64.242,
+    PKR: 276.5935, PLN: 4.1512, RSD: 110.2343, RUB: 82.5571, SAR: 3.75,
+    SEK: 10.5133, SGD: 1.3012, THB: 34.0651, TRY: 51.5818, TWD: 33.0986,
+    UAH: 45.0895, UYU: 41.4547, VND: 26045.31, ZAR: 17.7929
+  };
+  var FIAT_CODES = ['AED', 'ARS', 'AUD', 'BRL', 'CAD', 'CHF', 'CLP', 'CNY', 'COP', 'CZK', 'DKK', 'EUR', 'GBP', 'GHS', 'HKD', 'HUF', 'IDR', 'ILS', 'INR', 'JPY', 'KRW', 'MXN', 'MYR', 'NGN', 'NOK', 'NZD', 'PHP', 'PKR', 'PLN', 'RSD', 'RUB', 'SAR', 'SEK', 'SGD', 'THB', 'TRY', 'TWD', 'UAH', 'USD', 'UYU', 'VND', 'ZAR'];
+  var FIAT_SKIP_ASSETS = { bitcoinregtest: true, bitcointestnet: true, test_cardano: true };
+  var FIAT_USD_PEG_TICKERS = { USDT: 1, USDC: 1, DAI: 1, TUSD: 1, USDP: 1, GUSD: 1, FDUSD: 1, USDE: 1, USDS: 1, PYUSD: 1, BUSD: 1, USDD: 1, UST: 1, USDT0: 1, RLUSD: 1, USD1: 1, LUSD: 1, SUSD: 1, CUSD: 1, ZUSD: 1 };
+  // Simulated Buy/Sell limits in USD. Every local currency gets the converted
+  // equivalent (e.g. EUR = 29,850 x 0.9365) and limits update when live FX
+  // rates arrive.
   var FIAT_BUY_MIN = 100;
-  var FIAT_BUY_MAX = 1500;
+  var FIAT_BUY_MAX = 29850;
   var FIAT_SELL_MIN = 20;
   var FIAT_SELL_MAX = 8000;
+
+  function nativeFiatMinFx() {
+    var min = 1;
+    FIAT_CODES.forEach(function (code) {
+      var v = Number(FIAT_FX[code]);
+      if (v > 0 && v < min) min = v;
+    });
+    return min > 0 ? min : 0.5;
+  }
+
+  function nativeFiatApplyFx(fx) {
+    if (!fx || !fx.rates || typeof fx.rates !== 'object') return false;
+    var changed = false;
+    FIAT_CODES.forEach(function (code) {
+      var v = Number(fx.rates[code]);
+      if (!Number.isFinite(v) || v <= 0) return;
+      if (code === 'USD') v = 1;
+      v = Math.round(v * 1e6) / 1e6;
+      if (Math.abs(v - FIAT_FX[code]) > 1e-9) {
+        FIAT_FX[code] = v;
+        changed = true;
+      }
+    });
+    if (changed || fx.updatedAt) {
+      SIM.fxMeta = {
+        updatedAt: Number(fx.updatedAt) || 0,
+        fetchedAt: Number(fx.fetchedAt) || 0,
+        source: String(fx.source || 'open.er-api.com')
+      };
+    }
+    return changed;
+  }
+
+  function nativeFiatFallbackPrice(name, ticker) {
+    var t = String(ticker || '').toUpperCase();
+    if (t && FIAT_USD_PEG_TICKERS[t]) return 1;
+    try {
+      var a = getAssets()[name];
+      if (a && String(a.fiatPeg || '').toUpperCase() === 'USD') return 1;
+    } catch (e) { /* ignore */ }
+    var key = String(name || t || 'unknown');
+    var h = 2166136261;
+    for (var i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return Number((0.01 + ((h % 100000) / 100000) * 24).toPrecision(6));
+  }
 
   function nativeFiatRound2(n) {
     return Math.round((Number(n) || 0) * 100) / 100;
@@ -8770,49 +9010,60 @@
     if (!nf || !nf.S || !nf.store) return null;
     var st = nf.store.getState();
     var all = (nf.S.assets && nf.S.assets.all(st)) || {};
-    var enabled = (nf.S.enabledAssets && nf.S.enabledAssets.getIsEnabled(st)) || null;
     var out = {};
     var info = {};
     // Version tag: bump when the published fiat asset/provider shape changes so
     // a running app republishes fiatAssets.
-    var sigBits = ['v2'];
+    var sigBits = ['v4'];
+    var minFx = nativeFiatMinFx();
     FIAT_CODES.forEach(function (code) {
+      var fx = FIAT_FX[code] || 1;
       // Fiat assets are keyed by PROVIDER name (moonpay), matching the crypto
       // side: the native selectors intersect provider keys between fiat and
       // crypto assets to decide availability (isAssetBuyIntersection/isOn),
-      // and getLimitsByAssets reads fiatAsset.providers[provider]. Using
-      // card/bank keys here made the native UI think buying/selling was not
-      // available in the user's location.
+      // and getLimitsByAssets reads fiatAsset.providers[provider]. Limits are
+      // expressed in the selected local currency: $100 min / $29,850 max buy
+      // and $20 min / $8,000 max sell converted from USD at the FX rate.
+      var fiatMinBuy = nativeFiatRound2(FIAT_BUY_MIN * fx);
+      var fiatMaxBuy = nativeFiatRound2(FIAT_BUY_MAX * fx);
+      var fiatMinSell = nativeFiatRound2(FIAT_SELL_MIN * fx);
+      var fiatMaxSell = nativeFiatRound2(FIAT_SELL_MAX * fx);
       out[code] = {
         type: 'fiat',
         name: code,
         providers: {
           moonpay: {
             isBuySupported: true, isSellSupported: true,
-            minBuyAmount: FIAT_BUY_MIN, maxBuyAmount: FIAT_BUY_MAX,
-            minSellAmount: FIAT_SELL_MIN, maxSellAmount: FIAT_SELL_MAX
+            minBuyAmount: fiatMinBuy,
+            maxBuyAmount: fiatMaxBuy,
+            minSellAmount: fiatMinSell,
+            maxSellAmount: fiatMaxSell
           }
         }
       };
+      sigBits.push(code + ':' + fx + ':' + fiatMinBuy + ':' + fiatMaxBuy + ':' + fiatMinSell + ':' + fiatMaxSell);
     });
+    // Offer every native crypto asset, not only the enabled toggle list, so
+    // every coin on Exodus can be bought/sold in the simulation. Skip cash,
+    // combined multi-network placeholders (not real coins) and testnets.
     Object.keys(all).sort().forEach(function (name) {
       var a = all[name];
-      if (!a) return;
-      var on = false;
-      if (typeof enabled === 'function') {
-        try { on = !!enabled(name); } catch (e) { on = false; }
-      } else if (enabled) {
-        on = !!enabled[name];
-      }
-      if (!on) return;
-      var price = nativeSwapPrice(a);
-      if (!(price > 0)) return;
+      if (!a || !name || name === CASH_NAME || FIAT_SKIP_ASSETS[name]) return;
+      if (a.assetType === 'MULTI_NETWORK_ASSET' || a.assetType === 'FIAT' || a.type === 'fiat' || a.isCombined === true) return;
+      if (isCombinedAsset(a)) return;
       var ticker = a.displayTicker || rawAssetTicker(name) || a.ticker || '';
+      var price = nativeSwapPrice(a);
+      if (!(price > 0)) price = nativeFiatFallbackPrice(name, ticker);
+      if (!(price > 0)) return;
       var r = FIAT_FEE_RATE;
       var minBuy = Math.max(1e-8, nativeFiatFloor8((FIAT_BUY_MIN * (1 - r)) / price));
-      var maxBuy = Math.max(minBuy, nativeFiatCeil8((FIAT_BUY_MAX * (1 - r)) / price));
-      var minSell = Math.max(1e-8, nativeFiatCeil8(FIAT_SELL_MIN / (price * (1 - r))));
-      var maxSell = Math.max(minSell, nativeFiatFloor8(FIAT_SELL_MAX / (price * (1 - r))));
+      var maxBuy = Math.max(minBuy, nativeFiatCeil8(FIAT_BUY_MAX / (price * minFx)));
+      var minSell = Math.max(1e-8, nativeFiatCeil8(FIAT_SELL_MIN / price));
+      var maxSell = Math.max(minSell, nativeFiatFloor8(FIAT_SELL_MAX / (price * minFx)));
+      var priceMap = {};
+      FIAT_CODES.forEach(function (code) {
+        priceMap[code] = price * (FIAT_FX[code] || 1);
+      });
       out[name] = {
         type: 'crypto',
         name: name,
@@ -8825,7 +9076,7 @@
             maxBuyAmount: maxBuy,
             minSellAmount: minSell,
             maxSellAmount: maxSell,
-            price: { USD: price, EUR: price * FIAT_FX.EUR, GBP: price * FIAT_FX.GBP }
+            price: priceMap
           }
         }
       };
@@ -8906,21 +9157,30 @@
       if (!(cryptoAmt > 0) || !(fiatAmt > 0)) return null;
       var fromAmt = type === 'buy' ? fiatAmt : cryptoAmt;
       var toAmt = type === 'buy' ? cryptoAmt : fiatAmt;
+      var usdPrice = info.priceUsd;
+      var fiatMinBuy = nativeFiatRound2(FIAT_BUY_MIN * fx);
+      var fiatMaxBuy = nativeFiatRound2(FIAT_BUY_MAX * fx);
+      var fiatMinSell = nativeFiatRound2(FIAT_SELL_MIN * fx);
+      var fiatMaxSell = nativeFiatRound2(FIAT_SELL_MAX * fx);
+      var cryptoMinBuy = nativeFiatCeil8(FIAT_BUY_MIN / usdPrice);
+      var cryptoMaxBuy = nativeFiatFloor8(FIAT_BUY_MAX / usdPrice);
+      var cryptoMinSell = nativeFiatCeil8(FIAT_SELL_MIN / usdPrice);
+      var cryptoMaxSell = nativeFiatFloor8(FIAT_SELL_MAX / usdPrice);
       var from = { amount: fromAmt, totalAmount: fromAmt, precision: type === 'buy' ? 2 : 8 };
       if (type === 'buy') {
-        from.minBuyAmount = FIAT_BUY_MIN;
-        from.maxBuyAmount = FIAT_BUY_MAX;
+        from.minBuyAmount = fiatMinBuy;
+        from.maxBuyAmount = fiatMaxBuy;
       } else {
-        from.minSellAmount = info.minSell;
-        from.maxSellAmount = info.maxSell;
+        from.minSellAmount = cryptoMinSell;
+        from.maxSellAmount = cryptoMaxSell;
       }
       var to = { amount: toAmt, totalAmount: toAmt, precision: type === 'buy' ? 8 : 2 };
       if (type === 'buy') {
-        to.minBuyAmount = info.minBuy;
-        to.maxBuyAmount = info.maxBuy;
+        to.minBuyAmount = cryptoMinBuy;
+        to.maxBuyAmount = cryptoMaxBuy;
       } else {
-        to.minSellAmount = FIAT_SELL_MIN;
-        to.maxSellAmount = FIAT_SELL_MAX;
+        to.minSellAmount = fiatMinSell;
+        to.maxSellAmount = fiatMaxSell;
       }
       return {
         provider: 'moonpay',
@@ -9147,8 +9407,11 @@
     bridge.getOrders = async function simFiatGetOrders() {
       return { ok: true, status: 200, json: async function () { return []; }, headers: { get: function () { return null; } } };
     };
-    // Never let the native plugin reach the real fiat server on unlock.
-    bridge.load = async function simFiatLoad() { return undefined; };
+    // Never let the native plugin reach the real fiat server on unlock. The
+    // real load() resolves when the fiat service is ready, which then starts
+    // the native fiatOrdersMonitor / atom observers and overwrites our
+    // simulated state; keep it pending so only this bridge supplies fiat data.
+    bridge.load = function simFiatLoad() { return new Promise(function () { /* pending by design */ }); };
     bridge.stop = function simFiatStop() { return undefined; };
 
     Object.keys(bridge).forEach(function (k) {
@@ -9206,7 +9469,6 @@
     nf.publishing = true;
     try {
       var assets = nativeFiatEnsureAssets();
-      if (!assets || !nf.assetsInfo || !Object.keys(nf.assetsInfo).length) return false;
       var st = nf.store.getState();
       if (!st) return false;
       var dispatch = function (name, payload) {
@@ -9257,9 +9519,15 @@
       }
 
       // 3) Supported fiat/crypto assets (live simulated prices + provider limits).
+      // Publish independently of the other slices: with no crypto prices yet
+      // the fiat assets/config/countries/user still need to be present so the
+      // native page can render instead of staying on its loader.
       var frState = st.fiatRamp || {};
-      var assetsLoaded = !!(frState.assets && frState.assets.loaded);
-      if (!assetsLoaded || nf.assetsPublishedSig !== nf.assetsSig) {
+      var publishedAssets = frState.assets && frState.assets.data && typeof frState.assets.data === 'object'
+        ? frState.assets.data : null;
+      var assetsMissing = !publishedAssets || Object.keys(publishedAssets).length === 0;
+      var hasAssets = !!(assets && typeof assets === 'object' && Object.keys(assets).length);
+      if (hasAssets && (assetsMissing || nf.assetsPublishedSig !== nf.assetsSig)) {
         dispatch('fiatAssets', assets);
         nf.assetsPublishedSig = nf.assetsSig;
       }
@@ -9488,25 +9756,15 @@
   }
 
   function nativeFiatUpdateClosePill() {
+    // The custom X/Close pill over the native Buy/Sell page was removed.
     var nf = SIM.nativeFiat;
-    if (!nf) return;
-    var pop = nf.popup;
-    var show = !!(pop.active && pop.sawOnramp && !SIM.add.open && nativeFiatRouteOn() && !pop.modalVisible);
-    if (!show) {
-      if (pop.closeEl) pop.closeEl.hidden = true;
-      return;
-    }
-    if (!pop.closeEl) {
-      pop.closeEl = h('button', {
-        id: 'xt-fiat-close', class: 'xt-fiat-close', type: 'button',
-        title: 'Close and return to your wallet', 'aria-label': 'Close Buy and Sell and return to your wallet',
-        onclick: function (e) { e.preventDefault(); e.stopPropagation(); nativeFiatClosePopup(); }
-      },
-        h('span', { class: 'xt-fiat-close__icon' }, makeIcon('x')),
-        h('span', { class: 'xt-fiat-close__label' }, 'Close'));
-    }
-    if (pop.closeEl.parentNode !== document.body) document.body.appendChild(pop.closeEl);
-    pop.closeEl.hidden = false;
+    if (nf && nf.popup) nf.popup.closeEl = null;
+    try {
+      var stale = document.querySelectorAll('#xt-fiat-close, .xt-fiat-close');
+      for (var i = 0; i < stale.length; i++) {
+        if (stale[i] && stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
+      }
+    } catch (e) { /* ignore */ }
   }
 
   function nativeFiatClosePopup() {
@@ -10761,21 +11019,35 @@
   // renders the checkmark illustration, title, message and OK button into
   // #exmo-container. Reuse that exact component so the isolated simulation
   // shows the identical dialog.
+  function showNativeDialog(opts) {
+    try {
+      var wr = globalThis.__exodusWebpackRequire || window.__exodusWebpackRequire;
+      if (wr && typeof wr(20).default === 'function') {
+        wr(20).default(opts);
+        return true;
+      }
+    } catch (e) {
+      console.warn('[Exodus Test] native dialog failed:', e && e.message ? e.message : e);
+    }
+    return false;
+  }
+
   function showNativeSentDialog(amount, assetName) {
     var ticker = nativeSentTicker(assetName);
     var base = 'You sent ' + formatNativeSentAmount(amount) + (ticker ? ' ' + ticker : '');
     var text = base + '.';
-    try {
-      var wr = globalThis.__exodusWebpackRequire || window.__exodusWebpackRequire;
-      if (wr && typeof wr(20).default === 'function') {
-        wr(20).default({ type: 'success', title: 'Sent!', text: text });
-        return true;
-      }
-    } catch (e) {
-      console.warn('[Exodus Test] native Sent! dialog failed:', e && e.message ? e.message : e);
-    }
+    if (showNativeDialog({ type: 'success', title: 'Sent!', text: text })) return true;
     console.warn('[Exodus Test] ' + text);
     return false;
+  }
+
+  // Use the same native concurrent modal service for send warnings, with a
+  // toast fallback if the warning type is not supported by the modal module.
+  function showNativeSendWarning(title, text) {
+    var shown = showNativeDialog({ type: 'warning', title: title, text: text });
+    if (!shown) showPeerNotice(title, text, true);
+    console.warn('[Exodus Test] ' + title + ' \u2014 ' + text);
+    return shown;
   }
 
   function closeNativeSendModal(wrap) {
@@ -10893,8 +11165,36 @@
           return;
         }
         SIM.nativeSendPending = false;
-        playSimSound('send');
         dispatchTxSend('TX_SEND_ACK');
+        var recipient = res.recipient && typeof res.recipient === 'object' ? res.recipient : {};
+        var peerInfo = res.peer && typeof res.peer === 'object' ? res.peer : {};
+        var status = recipient.status || '';
+        var delivery = recipient.delivery || peerInfo.delivery || '';
+        var sentTicker = nativeSentTicker(data.assetName) || '';
+        var sentAmount = formatNativeSentAmount(data.amount);
+        if (status === 'unknown') {
+          // The address is neither one of this computer's receive addresses nor
+          // a registered Exodus Test peer. addTx saved it locally only, so warn
+          // instead of showing the misleading "Sent!" dialog.
+          closeNativeSendModal(wrap);
+          showNativeSendWarning('Address not in Exodus Test People',
+            'This address is not one of your own receive addresses and is not a registered Exodus Test peer, so ' +
+            sentAmount + (sentTicker ? ' ' + sentTicker : '') +
+            ' was only saved in this computer\u2019s local simulation. It was NOT delivered to another computer. ' +
+            'On the receiving computer, open Tools \u2192 Exodus Test People, save its GitHub token, then click Refresh Now / Publish Now and try again.');
+          return;
+        }
+        if (status === 'peer' && delivery === 'failed') {
+          var peerName = recipient.peerName || peerInfo.name || 'the recipient';
+          closeNativeSendModal(wrap);
+          showNativeSendWarning('Not delivered to ' + peerName,
+            sentAmount + (sentTicker ? ' ' + sentTicker : '') +
+            ' was saved in your local simulation, but it could not be delivered to ' + peerName +
+            (recipient.error ? ': ' + recipient.error + '.' : '.') +
+            ' Check the GitHub token under Tools \u2192 Exodus Test People and click Publish Now / Refresh Now, then try again.');
+          return;
+        }
+        playSimSound('send');
         closeNativeSendModal(wrap);
         showNativeSentDialog(data.amount, data.assetName);
       }, function (err) {
@@ -11421,7 +11721,13 @@
     for (var i = 0; i < actions.length; i++) {
       var action = actions[i];
       var bind = eff[action];
-      if (!bind || !eventMatchesBinding(e, bind)) continue;
+      var matched = !!bind && eventMatchesBinding(e, bind);
+      if (!matched && MAC_TOGGLE_FALLBACK && !typing && action === 'toggleStudio' &&
+          (!bind || bind === 'Insert') && eventMatchesBinding(e, 'Meta+KeyK')) {
+        matched = true;
+        bind = 'Meta+KeyK';
+      }
+      if (!matched) continue;
       if (typing && !bindingAllowedInTyping(bind)) continue;
       consumeEvent(e);
       if (e.repeat) return;
@@ -11588,6 +11894,27 @@
       SIM.history = payload.history;
       if (SIM.ready) applyAll(false);
     });
+    ipc.on('sim:v2:fx', function (_event, payload) {
+      if (!payload) return;
+      if (payload.status) SIM.fxStatus = payload.status;
+      var changed = false;
+      if (payload.fx) {
+        SIM.fx = payload.fx;
+        changed = nativeFiatApplyFx(payload.fx);
+      }
+      if (SIM.ready) {
+        // Live FX updates change every local currency limit and provider price
+        // map; republish the fiat assets so the native Buy/Sell UI refreshes.
+        try {
+          if (changed) nativeFiatEnsureAssets();
+          installNativeFiatBridge();
+          nativeFiatPublish(true);
+        } catch (eFx) { /* ignore */ }
+        if (changed) {
+          try { if (SIM.add.open) renderAddDynamic(); else nativeViewRefresh(); } catch (eFx2) { /* ignore */ }
+        }
+      }
+    });
     ipc.on('sim:v2:network', function (_event, payload) {
       if (!payload || !payload.network) return;
       applyNetwork(payload.network);
@@ -11751,6 +12078,9 @@
           SIM.market = res.market || null;
           SIM.history = res.history || null;
           SIM.status = res.status || null;
+          SIM.fx = res.fx || null;
+          SIM.fxStatus = res.fxStatus || null;
+          if (SIM.fx) nativeFiatApplyFx(SIM.fx);
           SIM.network = res.network || null;
           SIM.update = res.update || null;
           return true;

@@ -23,6 +23,38 @@ const electron = require('electron');
 
 const { app, ipcMain, session, shell } = electron;
 
+// Load the updater while this file is still being required from the very first
+// line of the native main bundle. Exodus hardens Module._resolveFilename later
+// during startup and rejects relative require() calls after that, so a lazy
+// require('./sim-updater') inside init() would fail.
+let updaterFactory = null;
+let updaterLoadError = null;
+try { updaterFactory = require('./sim-updater').createUpdater; } catch (err) { updaterLoadError = err; }
+
+// macOS: apps started from Finder/Dock get no --datadir argument. Point
+// userData at the isolated ExodusTest folder under ~/Library/Application
+// Support (the same folder the updater relaunches with) before the native main
+// bundle reads arguments. An explicit --datadir still wins (applied later by
+// the native main bundle).
+if (process.platform === 'darwin') {
+  // LaunchServices may append -psn_0_<pid> when launching from Finder; the
+  // native argv whitelist would reject it, so drop it before it parses argv.
+  for (let i = process.argv.length - 1; i >= 1; i--) {
+    if (/^-psn_[0-9_]+$/.test(String(process.argv[i] || ''))) process.argv.splice(i, 1);
+  }
+  const hasDataDir = process.argv.slice(1).some(a => {
+    const s = String(a || '');
+    return s === '--datadir' || s.startsWith('--datadir=');
+  });
+  if (!hasDataDir) {
+    try {
+      app.setPath('userData', path.join(app.getPath('appData'), 'ExodusTest', 'userData'));
+    } catch (err) {
+      console.error('[Exodus Test] failed to set macOS default userData:', err && err.message ? err.message : err);
+    }
+  }
+}
+
 // Dev-only: allow an explicit local DevTools port for automated testing.
 // Never enabled unless the EXODUS_TEST_DEBUG_PORT environment variable is set.
 const debugPort = process.env.EXODUS_TEST_DEBUG_PORT;
@@ -36,6 +68,7 @@ if (debugPort && /^\d{2,5}$/.test(debugPort)) {
 let STATE_DIR;
 let STATE_FILE;
 let MARKET_CACHE_FILE;
+let FIAT_FX_FILE;
 let HISTORY_CACHE_FILE;
 let IDENTITY_FILE;
 let NETWORK_CACHE_FILE;
@@ -686,6 +719,9 @@ let networkSync = {
   lastPublishError: ''
 };
 let ghAuthCache = { token: '', source: 'none', expiresAt: 0 };
+// Last GitHub /user + /repos permission check for the current token (keyed by
+// a hash of the token so the token itself is never kept twice or exposed).
+let ghAuthVerify = { sig: '', ok: null, canPush: false, at: 0 };
 let ghQueue = Promise.resolve();
 let githubRefreshQueued = false;
 let githubPublishQueued = false;
@@ -1368,6 +1404,19 @@ function cleanGithubToken(value) {
   return s;
 }
 
+function githubTokenFilePath() {
+  return path.join(STATE_DIR, 'github-token.txt');
+}
+
+function githubTokenFilePresent() {
+  try { return fs.existsSync(githubTokenFilePath()); } catch (err) { return false; }
+}
+
+function envGithubTokenPresent() {
+  const envToken = process.env.EXODUS_TEST_GITHUB_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  return !!(envToken && String(envToken).trim());
+}
+
 function readConfiguredGithubToken() {
   const envToken = process.env.EXODUS_TEST_GITHUB_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (envToken && String(envToken).trim()) {
@@ -1375,7 +1424,7 @@ function readConfiguredGithubToken() {
     if (token) return { token, source: 'env' };
   }
   try {
-    const raw = fs.readFileSync(path.join(STATE_DIR, 'github-token.txt'), 'utf8');
+    const raw = fs.readFileSync(githubTokenFilePath(), 'utf8');
     const line = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean);
     const token = line ? cleanGithubToken(line) : '';
     if (token) return { token, source: 'token-file' };
@@ -1384,6 +1433,10 @@ function readConfiguredGithubToken() {
 }
 
 function gitCredentialFill() {
+  // macOS shows a Command Line Developer Tools install prompt the first time
+  // /usr/bin/git is spawned in a packaged app. Never call git there: the
+  // token is saved in-app (Tools -> Exodus Test People) instead.
+  if (process.platform === 'darwin') return Promise.resolve('');
   return new Promise(resolve => {
     let done = false;
     let child = null;
@@ -1438,6 +1491,10 @@ async function resolveGithubAuth() {
   if (Date.now() < ghAuthCache.expiresAt) {
     return { token: ghAuthCache.token, source: ghAuthCache.source };
   }
+  if (process.platform === 'darwin') {
+    ghAuthCache = { token: '', source: 'none', expiresAt: Date.now() + GH_AUTH_NEGATIVE_MS };
+    return { token: '', source: 'none' };
+  }
   const token = await gitCredentialFill();
   if (token) {
     ghAuthCache = { token, source: 'git-credential', expiresAt: Date.now() + GH_AUTH_POSITIVE_MS };
@@ -1447,13 +1504,25 @@ async function resolveGithubAuth() {
   return { token: '', source: 'none' };
 }
 
+function githubAuthTokenSig(token) {
+  return token ? sha256Hex('exodus-test-github-auth:' + token) : '';
+}
+
+function githubAuthVerified(auth) {
+  if (!auth || !auth.token) return false;
+  if (!ghAuthVerify.sig) return null;
+  return ghAuthVerify.sig === githubAuthTokenSig(auth.token) ? !!ghAuthVerify.ok : null;
+}
+
 function currentAuthStatus() {
   const configured = readConfiguredGithubToken();
-  if (configured) return { authenticated: true, authSource: configured.source };
-  if (ghAuthCache.token && Date.now() < ghAuthCache.expiresAt) {
-    return { authenticated: true, authSource: ghAuthCache.source };
+  if (configured) {
+    return { authenticated: true, authSource: configured.source, authVerified: githubAuthVerified(configured) };
   }
-  return { authenticated: false, authSource: 'none' };
+  if (ghAuthCache.token && Date.now() < ghAuthCache.expiresAt) {
+    return { authenticated: true, authSource: ghAuthCache.source, authVerified: githubAuthVerified(ghAuthCache) };
+  }
+  return { authenticated: false, authSource: 'none', authVerified: false };
 }
 
 function httpsJson(method, url, headers, bodyObj, timeoutMs) {
@@ -1848,7 +1917,13 @@ async function doGithubPublish(force) {
   const cfg = getGithubConfig();
   if (!cfg.enabled) return false;
   const identity = getPeerIdentity();
-  if (!identityHasAddresses(identity)) return false;
+  if (!identityHasAddresses(identity)) {
+    networkSync.lastPublishAt = Date.now();
+    networkSync.lastPublishOk = false;
+    networkSync.lastPublishError = 'No receive addresses extracted yet. Open Tools and refresh addresses.';
+    broadcastNetwork();
+    return false;
+  }
   const hash = identitySemanticHash(identity);
   const remoteMissing = !networkCache.remoteSelfSha;
   if (!force && identity.sync.publishedHash === hash && !remoteMissing) return false;
@@ -1899,6 +1974,66 @@ async function doGithubPublish(force) {
     broadcastNetwork();
   }
   return ok;
+}
+
+// Verify the saved/env GitHub token against the API and check that it can
+// write to the private registry repository. Never returns the token itself.
+async function probeGithubAuth() {
+  const cfg = getGithubConfig();
+  const auth = await resolveGithubAuth();
+  if (!auth.token) {
+    return {
+      ok: false,
+      authenticated: false,
+      canPush: false,
+      authSource: auth.authSource || 'none',
+      login: '',
+      repo: cfg.repo,
+      error: process.platform === 'darwin'
+        ? 'No GitHub token saved on this Mac. Paste a fine-grained token with Contents read/write for ' + cfg.repo + '.'
+        : 'No GitHub token saved on this PC. Paste a token or sign in with Git Credential Manager.'
+    };
+  }
+  const tokenSig = githubAuthTokenSig(auth.token);
+  let login = '';
+  try {
+    const user = await githubApi('GET', '/user', { auth });
+    login = user.json && typeof user.json.login === 'string' ? user.json.login : '';
+  } catch (err) {
+    ghAuthVerify = { sig: tokenSig, ok: false, canPush: false, at: Date.now() };
+    return {
+      ok: false,
+      authenticated: false,
+      canPush: false,
+      authSource: auth.source,
+      login: '',
+      repo: cfg.repo,
+      error: friendlyGithubError(err)
+    };
+  }
+  let canPush = false;
+  let repoError = '';
+  try {
+    const repo = await githubApi('GET', '/repos/' + cfg.repo, { auth });
+    const perms = repo.json && repo.json.permissions;
+    canPush = !!(perms && (perms.push === true || perms.admin === true));
+    if (!canPush) {
+      repoError = 'The token can read ' + cfg.repo + ' but not write to it. Give it Contents: Read and write access.';
+    }
+  } catch (errRepo) {
+    repoError = friendlyGithubError(errRepo);
+  }
+  const ok = !!(login && canPush);
+  ghAuthVerify = { sig: tokenSig, ok, canPush, at: Date.now() };
+  return {
+    ok,
+    authenticated: !!login,
+    canPush,
+    authSource: auth.source,
+    login,
+    repo: cfg.repo,
+    error: ok ? '' : (repoError || ('Token could not write to ' + cfg.repo + '.'))
+  };
 }
 
 /* ---- Peer transfers ------------------------------------------------------ */
@@ -2278,10 +2413,23 @@ function queueGithubDelivery(txId, transfer) {
 
 /* ---- Network snapshot + lifecycle --------------------------------------- */
 
+function identityAddressStats(identity) {
+  let portfolios = 0;
+  let addresses = 0;
+  const accounts = orderedPeerAccounts((identity && identity.accounts) || {});
+  for (const id of Object.keys(accounts)) {
+    const count = Object.keys((accounts[id] && accounts[id].addresses) || {}).length;
+    if (count > 0) portfolios++;
+    addresses += count;
+  }
+  return { portfolios, addresses };
+}
+
 function buildNetworkSnapshot() {
   const identity = getPeerIdentity();
   const cfg = getGithubConfig();
   const auth = currentAuthStatus();
+  const stats = identityAddressStats(identity);
   const ownAccounts = {};
   const ownSrc = identity.accounts && typeof identity.accounts === 'object' ? identity.accounts : {};
   for (const acct of Object.keys(orderedPeerAccounts(ownSrc))) {
@@ -2312,6 +2460,14 @@ function buildNetworkSnapshot() {
       branch: cfg.branch,
       authenticated: auth.authenticated,
       authSource: auth.authSource,
+      authVerified: auth.authVerified,
+      tokenFilePresent: githubTokenFilePresent(),
+      envTokenPresent: envGithubTokenPresent(),
+      addressCount: stats.addresses,
+      portfolioCount: stats.portfolios,
+      publishedHashMatches: !!(identity.sync && identity.sync.publishedHash &&
+        identity.sync.publishedHash === identitySemanticHash(identity)),
+      lastPublishedAt: (identity.sync && identity.sync.publishedAt) || '',
       refreshing: networkSync.refreshing,
       publishing: networkSync.publishing,
       lastRefreshAt: networkSync.lastRefreshAt,
@@ -2810,6 +2966,112 @@ function broadcast(channel, payload) {
       try { wc.send(channel, payload); } catch (err) { /* ignore closing windows */ }
     }
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Fiat exchange rates (USD -> local currencies for native Buy/Sell)          */
+/* ------------------------------------------------------------------------- */
+
+const FIAT_FX_URL = 'https://open.er-api.com/v6/latest/USD';
+const FIAT_FX_REFRESH_MS = 6 * 60 * 60e3;
+const FIAT_FX_CODES = [
+  'AED', 'ARS', 'AUD', 'BRL', 'CAD', 'CHF', 'CLP', 'CNY', 'COP', 'CZK', 'DKK',
+  'EUR', 'GBP', 'GHS', 'HKD', 'HUF', 'IDR', 'ILS', 'INR', 'JPY', 'KRW', 'MXN',
+  'MYR', 'NGN', 'NOK', 'NZD', 'PHP', 'PKR', 'PLN', 'RSD', 'RUB', 'SAR', 'SEK',
+  'SGD', 'THB', 'TRY', 'TWD', 'UAH', 'USD', 'UYU', 'VND', 'ZAR'
+];
+let lastFiatFx = null;
+let fiatFxStatus = { ok: false, stale: true, lastError: '', lastAttemptAt: 0, lastSuccessAt: 0 };
+let fiatFxInflight = null;
+let fiatFxTimer = null;
+
+function normalizeFiatFxRates(rates) {
+  if (!rates || typeof rates !== 'object' || Array.isArray(rates)) return null;
+  const out = {};
+  let count = 0;
+  for (const code of FIAT_FX_CODES) {
+    if (code === 'USD') { out.USD = 1; count++; continue; }
+    const v = Number(rates[code]);
+    if (Number.isFinite(v) && v > 0 && v < 1e9) {
+      out[code] = Math.round(v * 1e6) / 1e6;
+      count++;
+    }
+  }
+  // Require most currencies so a partial/broken response never replaces good rates.
+  if (count < 30) return null;
+  out.USD = 1;
+  return out;
+}
+
+function normalizeFiatFxCache(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rates = normalizeFiatFxRates(raw.rates);
+  if (!rates) return null;
+  const fetchedAt = Number(raw.fetchedAt) > 0 ? Number(raw.fetchedAt) : Date.now();
+  const updatedAt = Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : fetchedAt;
+  return { base: 'USD', rates, updatedAt, fetchedAt, source: String(raw.source || 'open.er-api.com') };
+}
+
+function loadFiatFxCache() {
+  try {
+    const cached = normalizeFiatFxCache(readJsonFile(FIAT_FX_FILE));
+    if (cached) {
+      lastFiatFx = cached;
+      fiatFxStatus = {
+        ok: true,
+        stale: Date.now() - cached.fetchedAt > FIAT_FX_REFRESH_MS,
+        lastError: '',
+        lastAttemptAt: cached.fetchedAt,
+        lastSuccessAt: cached.fetchedAt
+      };
+    }
+  } catch (err) { /* ignore */ }
+}
+
+function broadcastFiatFx() {
+  broadcast('sim:v2:fx', { fx: lastFiatFx, status: fiatFxStatus });
+}
+
+function refreshFiatFx(force) {
+  if (fiatFxInflight) return fiatFxInflight;
+  const now = Date.now();
+  if (!force && lastFiatFx && now - lastFiatFx.fetchedAt < FIAT_FX_REFRESH_MS) {
+    return Promise.resolve(lastFiatFx);
+  }
+  fiatFxStatus = { ...fiatFxStatus, lastAttemptAt: now };
+  fiatFxInflight = (async () => {
+    try {
+      const raw = await httpGetJson(FIAT_FX_URL, 12000);
+      const rates = normalizeFiatFxRates(raw && raw.rates);
+      if (!rates) throw new Error('Exchange-rate response had no usable rates');
+      const nowMs = Date.now();
+      const updateMs = Number(raw && raw.time_last_update_unix) * 1000;
+      lastFiatFx = {
+        base: 'USD',
+        rates,
+        updatedAt: Number.isFinite(updateMs) && updateMs > 0 ? updateMs : nowMs,
+        fetchedAt: nowMs,
+        source: 'open.er-api.com'
+      };
+      fiatFxStatus = { ok: true, stale: false, lastError: '', lastAttemptAt: nowMs, lastSuccessAt: nowMs };
+      if (FIAT_FX_FILE) writeJsonFile(FIAT_FX_FILE, lastFiatFx);
+      broadcastFiatFx();
+    } catch (err) {
+      fiatFxStatus = {
+        ...fiatFxStatus,
+        ok: !!lastFiatFx,
+        stale: true,
+        lastError: errMsg(err),
+        lastAttemptAt: now
+      };
+      broadcastFiatFx();
+      console.error('[Exodus Test] fiat FX refresh failed:', fiatFxStatus.lastError);
+    } finally {
+      fiatFxInflight = null;
+    }
+    return lastFiatFx;
+  })();
+  return fiatFxInflight;
 }
 
 function refreshMarket(force) {
@@ -4354,12 +4616,26 @@ const actions = {
       }
     }
 
+    const recipientStatus = isIncoming ? 'incoming'
+      : (peerMatch ? 'peer' : (ownMatch ? 'own' : 'unknown'));
+    const recipientDelivery = isIncoming ? 'incoming'
+      : (peerMatch && peerFields ? peerFields.peerDelivery : (ownMatch ? 'own' : 'unknown'));
     return {
       ok: true,
       state,
       transaction: tx,
+      recipient: {
+        status: recipientStatus,
+        address: rawTo,
+        peerId: peerMatch ? peerMatch.peer.peerId : '',
+        peerName: peerMatch ? String(peerMatch.peer.name || '') : '',
+        channel: peerFields ? peerFields.peerChannel : (ownMatch ? 'own' : ''),
+        delivery: recipientDelivery,
+        error: deliveryError || ''
+      },
       peer: peerMatch && peerFields ? {
         peerId: peerFields.peerId,
+        name: String(peerMatch.peer.name || ''),
         channel: peerFields.peerChannel,
         delivery: peerFields.peerDelivery
       } : null
@@ -5537,6 +5813,97 @@ const actions = {
     return { ok: true, network: buildNetworkSnapshot() };
   },
 
+  async testGithubAuth() {
+    const auth = await probeGithubAuth();
+    broadcastNetwork();
+    return { ...auth, network: buildNetworkSnapshot() };
+  },
+
+  async saveGithubToken(payload) {
+    const input = payload || {};
+    const raw = input.token !== undefined ? input.token : input.value;
+    const token = cleanGithubToken(raw);
+    if (!token) return { ok: false, error: 'Paste a GitHub token first.', network: buildNetworkSnapshot() };
+    if (/\s/.test(token) || token.length < 20 || token.length > 255) {
+      return {
+        ok: false,
+        error: 'That does not look like a GitHub token. Paste a personal access token (starts with ghp_ or github_pat_).',
+        network: buildNetworkSnapshot()
+      };
+    }
+    try {
+      const file = githubTokenFilePath();
+      fs.mkdirSync(STATE_DIR, { recursive: true });
+      const tmp = file + '.' + process.pid + '.' + randHex(4) + '.tmp';
+      fs.writeFileSync(tmp, token + '\n', { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(tmp, 0o600); } catch (errMode) { /* best effort on Windows */ }
+      fs.renameSync(tmp, file);
+      try { fs.chmodSync(file, 0o600); } catch (errMode2) { /* best effort on Windows */ }
+    } catch (err) {
+      return { ok: false, error: 'Could not save the token: ' + errMsg(err), network: buildNetworkSnapshot() };
+    }
+    ghAuthCache = { token: '', source: 'none', expiresAt: 0 };
+    broadcastNetwork();
+    const auth = await probeGithubAuth();
+    let published = false;
+    let publishError = '';
+    if (auth.ok) {
+      await queueGithubRefresh(true);
+      published = await queueGithubPublish(true);
+      if (!published) publishError = networkSync.lastPublishError || 'Publishing failed.';
+    } else {
+      publishError = auth.error || 'GitHub token could not be verified.';
+    }
+    const network = buildNetworkSnapshot();
+    const notice = published
+      ? 'GitHub token verified as @' + (auth.login || 'user') + ' and saved. Receive addresses published to ' + network.sync.repo + '.'
+      : (auth.ok
+        ? 'GitHub token saved, but publishing failed: ' + publishError
+        : 'GitHub token saved, but it could not publish: ' + publishError);
+    return { ok: true, saved: true, auth, published, publishError, notice, network };
+  },
+
+  async clearGithubToken() {
+    try { fs.unlinkSync(githubTokenFilePath()); } catch (err) { /* already absent */ }
+    ghAuthCache = { token: '', source: 'none', expiresAt: 0 };
+    ghAuthVerify = { sig: '', ok: null, canPush: false, at: 0 };
+    broadcastNetwork();
+    return { ok: true, cleared: true, network: buildNetworkSnapshot() };
+  },
+
+  async publishNow() {
+    try { pollLocalRelay(); } catch (err) { /* ignore */ }
+    const cfg = getGithubConfig();
+    if (!cfg.enabled) {
+      return { ok: false, error: 'GitHub sync is disabled in this build.', network: buildNetworkSnapshot() };
+    }
+    const identity = getPeerIdentity();
+    if (!identityHasAddresses(identity)) {
+      networkSync.lastPublishAt = Date.now();
+      networkSync.lastPublishOk = false;
+      networkSync.lastPublishError = 'No receive addresses extracted yet. Open Tools and refresh addresses.';
+      broadcastNetwork();
+      return { ok: false, error: networkSync.lastPublishError, network: buildNetworkSnapshot() };
+    }
+    const auth = await probeGithubAuth();
+    if (!auth.authenticated) {
+      return { ok: false, error: auth.error || 'No GitHub token saved on this computer.', auth, network: buildNetworkSnapshot() };
+    }
+    if (!auth.canPush) {
+      return { ok: false, error: auth.error || 'The saved GitHub token cannot write to this repository.', auth, network: buildNetworkSnapshot() };
+    }
+    await queueGithubRefresh(true);
+    const published = await queueGithubPublish(true);
+    const network = buildNetworkSnapshot();
+    return {
+      ok: published,
+      published,
+      error: published ? '' : (network.sync.lastPublishError || 'Publishing failed.'),
+      auth,
+      network
+    };
+  },
+
   resolveAddress(payload) {
     const input = payload || {};
     const raw = String(input.address !== undefined ? input.address : (input.to || '')).trim();
@@ -5687,6 +6054,15 @@ const actions = {
 
   market() {
     return { market: lastMarket, history: lastHistory, status: marketStatus };
+  },
+
+  fiatFx() {
+    return { ok: true, fx: lastFiatFx, status: fiatFxStatus };
+  },
+
+  async refreshFiatFx() {
+    const fx = await refreshFiatFx(true);
+    return { ok: !!fx, fx, status: fiatFxStatus };
   }
 };
 
@@ -6036,8 +6412,8 @@ function blockNetwork(ses) {
 
 function initUpdater() {
   try {
-    const { createUpdater } = require('./sim-updater');
-    simUpdater = createUpdater({
+    if (!updaterFactory) throw updaterLoadError || new Error('sim-updater module unavailable');
+    simUpdater = updaterFactory({
       getStateDir: () => STATE_DIR,
       getDataDir: () => app.getPath('userData'),
       broadcast
@@ -6053,6 +6429,7 @@ function init() {
   STATE_DIR = path.join(app.getPath('userData'), 'exodus-sim');
   STATE_FILE = path.join(STATE_DIR, 'simulation.json');
   MARKET_CACHE_FILE = path.join(STATE_DIR, 'market-cache.json');
+  FIAT_FX_FILE = path.join(STATE_DIR, 'fiat-fx.json');
   HISTORY_CACHE_FILE = path.join(STATE_DIR, 'history-cache.json');
   IDENTITY_FILE = path.join(STATE_DIR, 'identity.json');
   NETWORK_CACHE_FILE = path.join(STATE_DIR, 'network-cache.json');
@@ -6081,6 +6458,7 @@ function init() {
 
   // Seed memory from disk caches before the first window asks for data.
   loadMarketCache();
+  loadFiatFxCache();
   loadHistoryCache();
   if (lastMarket) {
     marketStatus = { ok: true, stale: true, lastError: null, lastSuccessAt: lastMarket.fetchedAt, lastAttemptAt: 0 };
@@ -6129,12 +6507,15 @@ function init() {
     if (url && !url.startsWith('file:')) throw new Error('Simulation IPC is restricted to the local app.');
     // Kick a refresh if we have no fresh data yet; don't block bootstrap.
     if (!lastMarket || Date.now() - (lastMarket.fetchedAt || 0) > 7000) refreshMarket(false);
+    refreshFiatFx(false);
     refreshHistory(false);
     return {
       state: readState(),
       market: lastMarket,
       history: lastHistory,
       status: marketStatus,
+      fx: lastFiatFx,
+      fxStatus: fiatFxStatus,
       network: buildNetworkSnapshot(),
       update: simUpdater ? simUpdater.getPublicStatus() : null
     };
@@ -6164,12 +6545,15 @@ function init() {
   // Immediate refresh when the app regains focus.
   app.on('browser-window-focus', () => {
     refreshMarket(false);
+    refreshFiatFx(false);
     triggerGithubFocusRefresh();
     try { if (simUpdater) simUpdater.onFocus(); } catch (_) {}
   });
 
   // First fetch + continuous live polling.
   refreshMarket(true);
+  refreshFiatFx(false);
+  fiatFxTimer = setInterval(() => refreshFiatFx(false), 30 * 60e3);
   refreshHistory(false);
   marketTimer = setInterval(() => refreshMarket(false), 8000);
   historyTimer = setInterval(() => refreshHistory(false), 12 * 60e3);
@@ -6183,6 +6567,7 @@ function init() {
 app.on('will-quit', () => {
   try { if (simUpdater) simUpdater.stop(); } catch (_) {}
   if (marketTimer) clearInterval(marketTimer);
+  if (fiatFxTimer) clearInterval(fiatFxTimer);
   if (historyTimer) clearInterval(historyTimer);
   if (pendingTimer) clearTimeout(pendingTimer);
   if (ownTransferTimer) clearTimeout(ownTransferTimer);

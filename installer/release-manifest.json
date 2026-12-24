@@ -1,15 +1,15 @@
 {
   "name": "Exodus Test",
-  "version": "1.2.0",
-  "release_tag": "v1.2.0",
+  "version": "1.3.1",
+  "release_tag": "v1.3.1",
   "asset": "ExodusTest-Setup.exe",
-  "asset_size_bytes": 190746112,
-  "asset_sha256": "0751cfd324c133ac8c41f7694518789f143b1fdc5216917e465108a0a9c7b2ea",
-  "embedded_payload_zip_size_bytes": 190319530,
-  "embedded_payload_zip_sha256": "56be59dcab2921a37fd19b3ad6a82b0bc0418dd614952615f6bde0acf1084e97",
-  "base_application": "Exodus Desktop 26.12.14 (official Windows installation)",
+  "asset_size_bytes": 190757888,
+  "asset_sha256": "9d802c43049f64190f96db6df79fea1a1bc85519878613c066dd090c6b1510c3",
+  "embedded_payload_zip_size_bytes": 190378610,
+  "embedded_payload_zip_sha256": "b3aa29034937561519fe296c72306de2710e4e0aea464813bc0d278e2bcc8d3c",
+  "base_application": "Exodus Desktop 26.12.14 (official Windows installation) for Windows; Electron 41.0.3 darwin-arm64 (official Electron release) for macOS",
   "base_app_asar_sha256": "99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df",
-  "default_profile": "Zero start: no holdings and no simulated transactions on a fresh profile. Press Insert to open the Add Transaction / Balances panel.",
+  "default_profile": "Zero start: no holdings and no simulated transactions on a fresh profile. Press Insert (or Cmd+K on macOS) to open the Add Transaction / Balances panel.",
   "installer_source": "installer/ExodusTestSetup.cs",
   "installer_build_script": "installer/build.ps1",
   "compiler": "csc.exe from .NET Framework 4.x (C# 5)",
@@ -17,8 +17,12 @@
   "patches": {
     "patched_files": {
       "src/app/main/index.js": {
-        "sha256": "92d90cbd4e32ec8bfd76b57b0083059f8bd2831b3c69b3a25d4011909d8dec0e",
-        "change": "prepends sim-main.js require"
+        "sha256": "d15f9402ce7403547cbf79b331bf2a7dda76c86246bfad17c320d61d35aaab5d",
+        "change": "prepends sim-main.js require; allows the --updated relaunch flag"
+      },
+      "src/app/ui/index.js": {
+        "sha256": "0305b74fd9e6a2a393b7943c92a3c966e4d4feb5e600b01025e2c6b667dac200",
+        "change": "exposes webpack require + pre-render hydration hook; relaxes only simulated Send balance/fee checks; adds LTC badge icon; allows deleting non-original portfolios while protecting the original portfolio; forces simulated fiat Buy/Sell availability and guards fiat reducers against empty or unavailable responses (no location alert)"
       },
       "src/static/exodus-prod.html": {
         "sha256": "a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49",
@@ -31,6 +35,8 @@
     },
     "added_files": [
       "src/app/main/sim-main.js",
+      "src/app/main/sim-updater.js",
+      "src/app/main/app-version.json",
       "src/static/sim/sim.css",
       "src/static/sim/sim.js"
     ]
@@ -39,7 +45,18 @@
     "Extracts the embedded payload to %LOCALAPPDATA%\\Programs\\ExodusTest (or /dir=<path>)",
     "Creates Exodus Test shortcuts on the Desktop and Start Menu pointing at ExodusTest.exe with the isolated --datadir",
     "Creates %LOCALAPPDATA%\\ExodusTest\\userData for simulation data",
-    "Launches ExodusTest.exe with --datadir=\"%LOCALAPPDATA%\\ExodusTest\\userData\" unless /nolaunch is passed"
+    "Launches ExodusTest.exe with --datadir=\"%LOCALAPPDATA%\\ExodusTest\\userData\" unless /nolaunch is passed",
+    "Supports /silent, /nolaunch, /update and /datadir=<path>; the Windows app updater runs it silently with /update to replace app files without touching userData",
+    "The installer itself has no network, downloader or update logic; automatic updates are performed by the installed app"
+  ],
+  "updater_behavior": [
+    "Feed: https://github.com/junoooo1/exodus-test/releases/latest/download/update-feed.json (HTTPS only; top-level Windows asset plus assets.win32-x64 and assets.darwin-arm64)",
+    "Checks about 5 seconds after startup, every 4 hours, and on window focus at most every 10 minutes; downloads automatically and verifies size + SHA-256 before applying",
+    "Windows: runs the downloaded ExodusTest-Setup.exe silently with /silent /nolaunch /update /dir=<install folder> /datadir=<data folder>, then relaunches ExodusTest.exe with --datadir and --updated",
+    "macOS: runs /usr/bin/ditto to stage the update, validates Contents/MacOS/ExodusTest, CodeResources and the bundle version, then runs a detached /bin/sh helper after quit to back up and swap ExodusTest.app with rollback, strip quarantine, re-register with LaunchServices and reopen with --datadir and --updated",
+    "macOS keeps the previous bundle at ~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app and logs to ~/Library/Application Support/ExodusTest/userData/updates/updater.log",
+    "v1.2.0's Windows updater module never loaded (lazy require was blocked by native Module._resolveFilename hardening); v1.3.0 and newer load sim-updater.js eagerly, so v1.2.0 users must install v1.3.0 (or newer) manually once. v1.3.0 clients update automatically to v1.3.1 on Windows and macOS.",
+    "Disable for testing with EXODUS_TEST_DISABLE_AUTO_UPDATE=1"
   ],
   "verification": {
     "standalone_silent_install_tested": true,
@@ -47,8 +64,32 @@
     "fresh_profile_zero_start_tested": true,
     "insert_key_panel_tested": true,
     "real_exodus_data_untouched": true,
+    "windows_updated_flag_relaunch_tested": true,
+    "macos_bundle_statically_verified": true,
+    "macos_runtime_tested_on_mac": false,
+    "native_fiat_buy_max_29850_usd_live_fx_tested": true,
+    "native_fiat_all_assets_and_currencies_tested": true,
+    "native_fiat_location_alert_removal_tested": true,
+    "github_token_save_test_clear_tested": true,
+    "unknown_recipient_warning_tested": true,
     "authenticode": "NotSigned",
-    "note": "The setup executable is unsigned, so Windows SmartScreen may warn. Verify the SHA-256 above and review the source in this repository before running."
+    "macos_signing": "ad-hoc signed with rcodesign 0.29.0, not Developer ID signed, not notarized",
+    "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS bundle was cross-built and statically verified on Windows but not executed on a real Mac."
   },
-  "notes": "v1.1.0: Fix Add Money receive sound/toast feedback (immediate + scheduled auto-executes), update notification copy, and restyle Simulation Studio into an admin-panel layout while keeping Exodus Test branding and existing controls."
+  "notes": "v1.3.1: simulated Buy/Sell now uses a 29,850.00 USD max converted into all 42 local currencies from live open.er-api.com rates (cached in exodus-sim/fiat-fx.json and refreshed on launch, focus and every 30 minutes); offers all 196 native crypto assets; removes the fiat location alert and custom close pill; adds the in-app GitHub token save/test/clear/publish controls and reliable cross-device Windows <-> Mac peer publishing; warns instead of showing Sent! when a native Send recipient is unknown; and removes the macOS git credential/Command Line Developer Tools prompt. Updater and feed remain compatible with v1.3.0. Staking is still pending.",
+  "macos_asset": "ExodusTest-arm64-mac.zip",
+  "macos_source_zip": "ExodusTest-1.3.1-arm64-mac.zip",
+  "macos_asset_size_bytes": 168724304,
+  "macos_asset_sha256": "638e7678078992b4f78ea80381148749477bb8e9e5044574f47370e59beb7f95",
+  "macos_runtime": "Electron 41.0.3 darwin-arm64 (official release), ad-hoc signed with rcodesign 0.29.0, not notarized",
+  "macos_minimum_version": "12.0 (macOS Monterey or newer)",
+  "macos_architecture": "Apple Silicon arm64 only",
+  "macos_bundle_id": "io.github.junoooo1.exodustest",
+  "macos_signing": "ad-hoc signed with rcodesign 0.29.0, not Developer ID signed and not notarized",
+  "macos_install": "Unzip, move ExodusTest.app to /Applications, then right-click > Open or run: xattr -dr com.apple.quarantine /Applications/ExodusTest.app",
+  "macos_default_user_data": "~/Library/Application Support/ExodusTest/userData",
+  "macos_default_relay": "~/Library/Application Support/ExodusTest/relay",
+  "macos_update_backup": "~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app",
+  "macos_update_log": "~/Library/Application Support/ExodusTest/userData/updates/updater.log",
+  "macos_menu_fallback": "Cmd+K opens/closes Simulation Studio on macOS when toggleStudio is left at Insert"
 }

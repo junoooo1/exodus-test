@@ -4,37 +4,51 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 
 **Simulation only.** No real wallet, no real funds, no real transactions. Not affiliated with Exodus.
 
-**Menu key: press `Insert`** to open the panel (Add Transaction, Balances, Simulated Transactions). Press `Esc` to close it.
+**Menu key: press `Insert` on Windows, or `Cmd+K` on macOS** (MacBook keyboards have no Insert key), to open the panel (Add Transaction, Balances, Simulated Transactions). Press `Esc` to close it.
 
 **Fresh profiles always start at $0.00** with no holdings and no simulated transactions.
 
-[Download `ExodusTest-Setup.exe`](https://github.com/junoooo1/exodus-test/releases/latest) ? [Screenshots](#screenshots) ? [What's new](#whats-new) ? [Is this a RAT?](#is-this-a-rat) ? [Review guide](REVIEW.md) ? [Security notes](SECURITY.md) ? [Changelog](CHANGELOG.md)
+[Windows download](https://github.com/junoooo1/exodus-test/releases/latest) · [macOS download](https://github.com/junoooo1/exodus-test/releases/latest) · [Screenshots](#screenshots) · [What's new](#whats-new) · [Is this a RAT?](#is-this-a-rat) · [Review guide](REVIEW.md) · [Security notes](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ---
 
-## What's new (unreleased, after v1.1.0)
+## What's new (v1.3.1)
 
+- **Buy max is 29,850.00 USD, converted into every local currency:** every Buy/Sell fiat currency (42 codes such as EUR, GBP, SEK, JPY, INR, VND and NGN) gets the converted limit from live exchange rates fetched from `open.er-api.com`. Rates are refreshed on launch, on window focus and every 30 minutes, cached in `exodus-sim\fiat-fx.json`, and the Buy/Sell limits update live when rates change (29,850 USD is about 313,800 SEK at current rates). Sell keeps its separate 20 / 8,000 USD limits, also converted per currency.
+- **Every Exodus crypto asset and currency in Buy/Sell:** the simulated Buy/Sell flow now offers all 196 non-testnet native crypto assets and 42 fiat currencies, each with live or deterministic fallback prices, provider limits and local-currency quotes.
+- **Fiat location alert removed:** the "Buying and selling crypto isn't available in your location" alert/modal and the custom Close pill are gone, so Buy/Sell opens directly in any location.
+- **Windows ↔ Mac peer sending fixed, with an in-app GitHub token box:** every active receive address the app extracts is published to the private registry `junoooo1/exodus-test-registry`. In the **Exodus Test People** card you can paste a fine-grained GitHub token (Contents: Read and write), **Save Token** locally to `exodus-sim\github-token.txt`, **Test Token**, **Clear Token** and **Publish Now**, with live sync status and diagnostics. See [Saving the GitHub token in the app](#saving-the-github-token-in-the-app).
+- **Unknown recipient warning:** if a native Send target is neither your own address nor a registered Exodus Test peer, the app now shows a clear warning instead of silently saving locally and showing `Sent!`.
+- **No macOS Command Line Developer Tools prompt:** the macOS build no longer runs `git credential fill` (or `/usr/bin/git`) when resolving GitHub auth; it uses the saved/env token only.
+- **Still pending:** staking is not fixed yet. Full history is in [CHANGELOG.md](CHANGELOG.md).
+
+## What's new (v1.3.0)
+
+- **macOS Apple Silicon (arm64) app added:** `ExodusTest-arm64-mac.zip` contains `ExodusTest.app` built on Electron 41.0.3 darwin-arm64 (the same Electron version as the Windows build). It is **ad-hoc signed, not notarized** and requires macOS 12 Monterey or newer on Apple Silicon; Intel Macs are not supported. The bundle was cross-built and statically verified on Windows but has **not been executed on a real Mac** in this environment. See [macOS Apple Silicon (arm64)](#macos-apple-silicon-arm64).
+- **Automatic updates on Windows and macOS:** the app checks the GitHub Releases feed, downloads your platform's asset, verifies its size and SHA-256, and installs it automatically while keeping your portfolios and data. On macOS a detached helper backs up and replaces `ExodusTest.app` with rollback and relaunches with your arguments; on Windows the downloaded installer runs silently in `/update` mode. See [Automatic updates](#automatic-updates).
+- **Windows updater fixed:** v1.2.0's updater module could never initialize because Exodus' native main bundle rejects relative `require()` calls after startup; v1.3.0 loads `sim-updater.js` before that hardening, and a variable-shadowing bug in the Windows relaunch helper is fixed too. **v1.2.0 cannot update itself — install v1.3.0 manually once.**
+- **macOS default data folder and `Cmd+K`:** launched from Finder without `--datadir`, macOS uses `~/Library/Application Support/ExodusTest/userData`. `Cmd+K` opens/closes Simulation Studio when the Studio toggle is left at `Insert`, hints show `⌘ + K`, and LaunchServices `-psn_*` arguments are ignored.
+- **Non-original portfolios can be deleted:** Portfolio Settings now lets you delete any portfolio except the original one, which remains protected.
 - **Send fake crypto to other Exodus Test users:** paste another profile's receive address into the native Send address field and confirm. Send stays the original address-only Exodus flow (no extra hint, label or peer screen): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds, then the original `Sent!` dialog. The recipient gets the fake coins about 2 seconds after the sender's transaction is sent, with the native `Receiving...` toast and the standard 60-second pending flow. Your own address shows the native-style own-address warning. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
 - **Private hashed peer registry:** each profile extracts its supported receive addresses on launch and publishes only one-way SHA-256 hashes to the shared local relay and (when enabled) the private GitHub registry `junoooo1/exodus-test-registry`. Raw receive addresses stay local, and registry/cache files never contain them.
 - **Incoming peer transfers show the sender's real address:** notifications, history and transaction details show the sender's actual raw address (e.g. `Received from <address>`), never their display name; personal notes stay plain.
 - **Live network fees normalized:** inflated bundled fee baselines (Ethereum, BNB Smart Chain, Bitcoin family, Tron energy, Arbitrum One, Rootstock) are scaled down and combined multi-network assets resolve to their real underlying fee, so native Send fees stay live and unit-correct at realistic values.
 - **More reliable receive-address extraction:** extraction retries while native providers warm up, works when the wallet account loads late, and records only bounded diagnostics without addresses.
-- **Display names and peer card:** the Insert panel's new **Exodus Test People** card lets you edit your display name, copy your own receive address, see tracked users and refresh the registry manually.
-
-The download below is still v1.1.0; these changes are in the repository source for the next release. See [CHANGELOG.md](CHANGELOG.md) for details.
+- **Display names and peer card:** the Insert panel's **Exodus Test People** card lets you edit your display name, copy your own receive address, see tracked users and refresh the registry manually.
 
 ## Read this first
 
-- **I built this with AI help.** I tested the app and the installer on my own PC, but I'm one person and AI-assisted code can have bugs, edge cases or things I simply didn't think of. It's provided as-is, without warranty. Use it at your own risk.
+- **I built this with AI help.** I tested the Windows app and installer on my own PC, and cross-built/statically verified the macOS bundle on Windows, but I'm one person and AI-assisted code can have bugs, edge cases or things I simply didn't think of. It's provided as-is, without warranty. Use it at your own risk.
 - **It's a simulation.** Use it for demos, screenshots, UI testing, learning or having fun. Don't use it to impersonate Exodus, scam someone, fake a payment proof, or make anyone believe you own real crypto.
 - **Never enter a real seed phrase, recovery words or real password.** Keep real funds in the real Exodus app.
 - **Not affiliated with Exodus.** "Exodus" is the trademark of its owner. This is an unofficial hobby/educational project and isn't connected to or endorsed by Exodus Movement.
+- **The macOS build is new and unverified on real Mac hardware.** It is Apple Silicon only and ad-hoc signed (not notarized), so macOS warns on first launch. See [macOS Apple Silicon (arm64)](#macos-apple-silicon-arm64).
 
 ### What "isolated" means here
 
-- **Separate app:** Exodus Test lives in its own folder and never opens or modifies an existing Exodus installation.
-- **Separate data:** it uses `%LOCALAPPDATA%\ExodusTest\userData` and refuses to start if `--datadir` points at your real Exodus data folder or doesn't contain `ExodusTest`.
-- **Separate network:** every `http://`, `https://`, `ws://` and `wss://` request from the app windows is cancelled. The simulation main process only fetches public price data (CoinGecko, CoinPaprika, Binance) and, when GitHub peer sync is enabled, uses the GitHub API (`api.github.com`) for the private hashed peer registry. Renderer windows never make network requests.
+- **Separate app:** Exodus Test lives in its own folder (`%LOCALAPPDATA%\Programs\ExodusTest` on Windows, `/Applications/ExodusTest.app` on macOS) and never opens or modifies an existing Exodus installation.
+- **Separate data:** Windows uses `%LOCALAPPDATA%\ExodusTest\userData`; macOS defaults to `~/Library/Application Support/ExodusTest/userData`. It refuses to start if `--datadir` points at your real Exodus data folder or doesn't contain `ExodusTest`.
+- **Separate network:** every `http://`, `https://`, `ws://` and `wss://` request from the app windows is cancelled. The simulation main process only fetches public price data (CoinGecko, CoinPaprika, Binance) and fiat exchange rates (`open.er-api.com`), uses the GitHub API (`api.github.com`) for the private hashed peer registry when GitHub peer sync is enabled, and checks/downloads automatic updates from the official GitHub Releases page (`github.com`, which redirects to GitHub's release CDN). Renderer windows never make network requests.
 - **No real transactions:** sending is simulated in the UI layer. Nothing is signed or broadcast to a blockchain. Peer transfers only move fake balances between Exodus Test profiles.
 
 ---
@@ -68,9 +82,11 @@ Real screenshots from the app. For the first four I loaded a pretend portfolio i
 
 ---
 
-## Download and install (standalone installer)
+## Download and install
 
-You don't need Node.js, Git, build tools or an existing Exodus install for this route.
+You don't need Node.js, Git, build tools or an existing Exodus install for either prebuilt download.
+
+### Windows (x64)
 
 1. Download **`ExodusTest-Setup.exe`** from the [Releases page](https://github.com/junoooo1/exodus-test/releases/latest).
 2. *(Recommended)* Check the size and SHA-256 in PowerShell:
@@ -80,15 +96,15 @@ You don't need Node.js, Git, build tools or an existing Exodus install for this 
    (Get-Item .\ExodusTest-Setup.exe).Length
    ```
 
-   Latest release (`v1.1.0`):
+   Latest release (`v1.3.1`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-Setup.exe` |
-   | Size | `190,697,472` bytes (~181.9 MB) |
-   | SHA-256 | `34f200e7023c6fe46d05334fcc9a75205bd08e195361156b483b08a3579fd95d` |
+   | Size | `190,757,888` bytes (~181.9 MB) |
+   | SHA-256 | `9d802c43049f64190f96db6df79fea1a1bc85519878613c066dd090c6b1510c3` |
 
-   The same values are in the release notes and `installer/release-manifest.json`. If they don't match, don't run the file.
+   The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the file.
 3. Run it and click **Install & Launch**. You need about 450 MB of free disk space and no admin rights. The app installs to `%LOCALAPPDATA%\Programs\ExodusTest`, with **Exodus Test** shortcuts on your Desktop and Start Menu.
 4. On first launch you may see the original Exodus "Funds at Risk / Back up your wallet" screen. Click **Continue without a backup** (and never enter a real seed phrase).
 5. Press **`Insert`** in the app to open the panel. A fresh profile starts at `$0.00` with `0` transactions.
@@ -97,9 +113,58 @@ You don't need Node.js, Git, build tools or an existing Exodus install for this 
 
 **What the installer does:** unpacks the embedded `payload.zip` to `%LOCALAPPDATA%\Programs\ExodusTest` (or `/dir=<path>`), creates the two shortcuts and the `%LOCALAPPDATA%\ExodusTest\userData` folder, and launches `ExodusTest.exe --datadir="%LOCALAPPDATA%\ExodusTest\userData"`. Nothing else.
 
-**What it doesn't do:** download anything, run an updater, run shell commands, write to the registry, install services or scheduled tasks, ask for admin rights, or touch `%APPDATA%\exodus`, `%LOCALAPPDATA%\exodus` or your existing Exodus install.
+**What the installer doesn't do:** download anything or update the app itself, run shell commands, write to the registry, install services or scheduled tasks, ask for admin rights, or touch `%APPDATA%\exodus`, `%LOCALAPPDATA%\exodus` or your existing Exodus install. Automatic updates are handled by the installed app (see [Automatic updates](#automatic-updates)); its silent `/update` mode only replaces the app files under `%LOCALAPPDATA%\Programs\ExodusTest` and keeps your data.
 
 Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [`installer/ExodusTestSetup.cs`](installer/ExodusTestSetup.cs), build script: [`installer/build.ps1`](installer/build.ps1).
+
+**Upgrading from v1.2.0?** Run the v1.3.1 installer manually once — v1.2.0's updater module never loaded, so it cannot update itself. Your `%LOCALAPPDATA%\ExodusTest\userData` data is kept. v1.3.0 users update automatically to v1.3.1.
+
+### macOS Apple Silicon (arm64)
+
+1. Download **`ExodusTest-arm64-mac.zip`** from the [Releases page](https://github.com/junoooo1/exodus-test/releases/latest).
+2. *(Recommended)* Check the size and SHA-256:
+
+   ```bash
+   shasum -a 256 ExodusTest-arm64-mac.zip
+   stat -f%z ExodusTest-arm64-mac.zip
+   ```
+
+   Latest release (`v1.3.1`):
+
+   | | |
+   | --- | --- |
+   | File | `ExodusTest-arm64-mac.zip` (`ExodusTest.app` inside) |
+   | Size | `168,724,304` bytes (~160.9 MB) |
+   | SHA-256 | `638e7678078992b4f78ea80381148749477bb8e9e5044574f47370e59beb7f95` |
+   | Requirements | macOS 12 Monterey or newer, Apple Silicon (arm64) only |
+
+   The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the app.
+3. Unzip it and move **`ExodusTest.app`** into `/Applications` (or another writable folder you keep). Don't run it from Downloads or the Desktop: macOS App Translocation makes that copy read-only and automatic updates stay off until you move it.
+4. First launch: right-click `ExodusTest.app` → **Open** → **Open**, or run:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/ExodusTest.app
+   open /Applications/ExodusTest.app
+   ```
+
+   The app is **ad-hoc signed, not Developer ID signed and not notarized** (there is no paid Apple certificate for this project), so macOS Gatekeeper warns on first launch. That warning is expected; only bypass it if you downloaded the zip from this official release and the SHA-256 matches.
+5. On first launch click **Continue without a backup** on the Exodus welcome screen (never enter a real seed phrase).
+6. Press **`Cmd+K`** (or `Insert` if your keyboard has it) to open Simulation Studio. A fresh profile starts at `$0.00` with no transactions.
+
+- **Data folder:** `~/Library/Application Support/ExodusTest/userData` by default when launched from Finder without `--datadir`; an explicit `--datadir` still wins. The shared relay is `~/Library/Application Support/ExodusTest/relay`.
+- **Auto-updates:** enabled automatically once `ExodusTest.app` is in a writable folder. The app checks GitHub Releases, downloads the arm64 zip, verifies size and SHA-256, stages and validates the bundle, then a detached helper swaps `/Applications/ExodusTest.app` after the app quits, keeps the previous bundle as backup, strips quarantine and reopens it. See [Automatic updates](#automatic-updates).
+- **Unverified on real hardware:** the macOS bundle was cross-built and statically verified on Windows (ZIP structure, Unix symlinks/modes, arm64 Mach-O, Info.plist, CodeResources seals, byte-identical app source, helper script syntax), but **it has not been executed on a real Mac** in this environment. It is a first macOS release — please report anything that breaks.
+
+---
+
+## Automatic updates
+
+Both the Windows and macOS builds check the GitHub Releases feed `https://github.com/junoooo1/exodus-test/releases/latest/download/update-feed.json` about 5 seconds after startup, every 4 hours, and on window focus (at most every 10 minutes). When a newer version is published, the app downloads that platform's asset, verifies its size and SHA-256, and installs it while keeping your portfolios and data:
+
+- **Windows:** runs the downloaded `ExodusTest-Setup.exe` silently with `/silent /nolaunch /update /dir=<install folder> /datadir=<data folder>`, then relaunches with `--datadir` and `--updated`.
+- **macOS:** stages `ExodusTest.app`, validates the executable, CodeResources and version, then a detached helper waits for the app to quit, backs up the previous bundle to `~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app`, swaps in the new bundle with rollback, strips quarantine, re-registers with LaunchServices and reopens it with the original arguments. The helper logs to `~/Library/Application Support/ExodusTest/userData/updates/updater.log`. Auto-update requires `ExodusTest.app` to be in a writable folder such as `/Applications` (not App Translocation from Downloads).
+
+The app also shows a small notice after a successful update. Set `EXODUS_TEST_DISABLE_AUTO_UPDATE=1` to turn automatic updates off for testing.
 
 ---
 
@@ -139,6 +204,17 @@ npm run installer
 
 That runs `installer\build.ps1`, compresses `install\` into `installer\.build\payload.zip`, compiles `installer\ExodusTestSetup.cs` with Windows' built-in `csc.exe` and writes `dist\ExodusTest-Setup.exe` while printing its size and SHA-256. Your rebuild will probably have a different SHA-256 than the release (zip timestamps and compiler metadata differ), which is normal.
 
+### Building the macOS app (cross-build on Windows)
+
+The Apple Silicon bundle can be built on Windows without a Mac:
+
+```powershell
+npm run patch
+npm run build:mac
+```
+
+`tools\build-mac.js` downloads the official Electron 41.0.3 `darwin-arm64` zip and `rcodesign` 0.29.0 once into `build-cache\` (verifying their SHA-256), builds and ad-hoc signs `ExodusTest.app`, and writes `dist\ExodusTest-<version>-arm64-mac.zip` (plus a `README-Mac.txt` inside the zip). `node tools\publish-update.js --version <version>` runs the Windows installer build and the macOS build, then writes `dist\update-feed.json` and `dist\SHASUMS256.txt` (add `--skip-build` to reuse existing artifacts or `--publish` to upload the release assets with GitHub credentials). The macOS app is ad-hoc signed with the entitlements in `tools\build-mac.js` and is not notarized.
+
 If Exodus is installed somewhere else, point the extractor at its `app-26.12.14` folder:
 
 ```powershell
@@ -158,14 +234,26 @@ The patches are written for Exodus Desktop 26.12.14. Other Exodus versions proba
 - **Edit balances:** change any value in the **Balances** panel and click **Apply Balances**. Totals, fiat values, tabs and charts update immediately.
 - **Simulated transactions:** each row shows the asset, direction, amount, USD value, date and a shortened TX ID. Use **Edit** or **Delete** on any row. Incoming transactions show as pending for about 60 seconds before confirming, while balances are credited right away. Outgoing transactions won't push a balance below zero.
 - **Start over:** **Reset Demo** wipes all simulated balances and transactions back to zero.
-- **Send:** the wallet's native Send flow works visually and is recorded as a simulated outgoing transaction. Nothing is sent to any blockchain. Pasting another Exodus Test profile's receive address sends fake coins to that profile through the same native Send flow (no extra peer screen or hint): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds before `Sent!`, and the recipient gets them about 2 seconds later with the native `Receiving...` toast and the standard 60-second pending flow. Pasting your own address shows the own-address warning. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
+- **Send:** the wallet's native Send flow works visually and is recorded as a simulated outgoing transaction. Nothing is sent to any blockchain. Pasting another Exodus Test profile's receive address sends fake coins to that profile through the same native Send flow (no extra peer screen or hint): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds before `Sent!`, and the recipient gets them about 2 seconds later with the native `Receiving...` toast and the standard 60-second pending flow. Pasting your own address shows the own-address warning. If the address is neither your own nor a registered Exodus Test peer, the app shows a clear warning instead of pretending the transfer was delivered. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
+- **Buy and Sell (simulated):** open the native **Buy and Sell** screen to buy fake crypto with simulated fiat or sell fake crypto for simulated USD cash. Every Exodus crypto asset and all 42 local currencies are selectable; the Buy max is 29,850.00 USD converted live into the selected currency. No real payment, card, bank or blockchain transaction is ever made.
 - **Charts:** live prices and candles feed the native price chart.
 
 ---
 
 ## Sending to another Exodus Test user
 
-Each profile gets a private identity in `exodus-sim\identity.json` (display name, peer ID and its own raw receive addresses). On launch it asks the native wallet for every supported receive address it can extract (165 assets in this build) and publishes a peer record containing only plain **one-way SHA-256 hashes** of those addresses. The record goes to the shared local relay folder and, when GitHub sync is enabled, to the private registry repository `junoooo1/exodus-test-registry` under `registry/peers/<peerId>.json`.
+Each profile gets a private identity in `exodus-sim\identity.json` (display name, peer ID and its own raw receive addresses). On launch it asks the native wallet for every active receive address across all native portfolios/assets it can extract (165 assets in this build) and publishes a peer record containing only plain **one-way SHA-256 hashes** of those addresses. The record goes to the shared local relay folder and, when GitHub sync is enabled and a token is available, to the private registry repository `junoooo1/exodus-test-registry` under `registry/peers/<peerId>.json`.
+
+**Saving the GitHub token in the app (Windows and macOS):**
+
+For Windows ↔ Mac sending to work, each machine needs a GitHub token that can write to `junoooo1/exodus-test-registry`:
+
+1. Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) with **Repository access → Only select repositories → `junoooo1/exodus-test-registry`** and **Permissions → Contents → Read and write**.
+2. In Exodus Test press `Insert` (or `Cmd+K` on macOS) to open the panel, find the **Exodus Test People** card, paste the token into the token box and click **Save Token**. The token is stored locally in `exodus-sim\github-token.txt` (readable only by your Windows user; on macOS in `~/Library/Application Support/ExodusTest/userData/exodus-sim/github-token.txt`) and is never logged, displayed or uploaded to the registry.
+3. Click **Test Token** to verify it against GitHub, then **Publish Now** to publish this profile's receive addresses immediately. The status pills show `GitHub connected`, `GitHub token rejected`, `GitHub token saved` (not verified yet) or `GitHub not connected`, and **Refresh Now** pulls the latest peer records.
+4. Do this on both the PC and the Mac. Each app then refreshes the registry every 15 seconds, publishes its own addresses and picks up the other machine's addresses, so Windows ↔ Mac sends resolve as registered peers.
+
+On macOS the app never runs `git credential fill` or `/usr/bin/git` (so it never triggers the Command Line Developer Tools prompt); the saved token box or `EXODUS_TEST_GITHUB_TOKEN` is the way to authenticate. On Windows, if no token is saved anywhere, it can still fall back to Git Credential Manager.
 
 **To send fake crypto to another person's Exodus Test profile:**
 
@@ -189,9 +277,9 @@ Each profile gets a private identity in `exodus-sim\identity.json` (display name
 | `EXODUS_TEST_GITHUB_SYNC` | enabled (`1`) | Set to `0` to disable GitHub sync; local relay still works. |
 | `EXODUS_TEST_GITHUB_REPO` | `junoooo1/exodus-test-registry` | Private registry repository (`owner/name`). Must stay private. |
 | `EXODUS_TEST_GITHUB_BRANCH` | `main` | Branch used for registry writes. |
-| `EXODUS_TEST_GITHUB_TOKEN` | none | Optional GitHub token. If unset, the app checks `GITHUB_TOKEN` / `GH_TOKEN`, then a one-line `exodus-sim\github-token.txt`, then Git Credential Manager (`git credential fill`). Tokens are never logged, displayed or written to the registry. |
+| `EXODUS_TEST_GITHUB_TOKEN` | none | Optional GitHub token. If unset, the app checks `GITHUB_TOKEN` / `GH_TOKEN`, then the token saved in-app (`exodus-sim\github-token.txt`), then on Windows only Git Credential Manager (`git credential fill`). macOS skips `git` entirely. Tokens are never logged, displayed or written to the registry. |
 
-The app refreshes the registry every 15 seconds when authenticated (5 minutes without a token), removes its processed incoming transfer files after delivery, and keeps a local cache of hashed peer records in `exodus-sim\network-cache.json`. The **Exodus Test People** card in the `Insert` panel also has a **Refresh Now** button and shows sync status.
+The app refreshes the registry every 15 seconds when authenticated (5 minutes without a token), removes its processed incoming transfer files after delivery, and keeps a local cache of hashed peer records in `exodus-sim\network-cache.json`. The **Exodus Test People** card in the `Insert` panel has the token box (**Save Token**, **Test Token**, **Clear Token**), **Publish Now**, **Refresh Now**, sync status pills and diagnostics. When a native Send target is neither your own address nor a registered peer, the app shows an unknown-recipient warning instead of `Sent!`; if a peer transfer cannot be delivered, it says so instead of claiming success.
 
 ---
 
@@ -202,12 +290,16 @@ The app refreshes the registry every 15 seconds when authenticated (5 minutes wi
 %LOCALAPPDATA%\ExodusTest\userData\        the separate test profile
   exodus-sim\simulation.json               your simulated balances and transactions
   exodus-sim\identity.json                 your local peer identity + raw receive addresses (never uploaded)
+  exodus-sim\github-token.txt              GitHub token saved from the in-app token box (never uploaded)
   exodus-sim\network-cache.json            cached hashed peer records and processed transfer IDs
   exodus-sim\market-cache.json             cached prices
+  exodus-sim\fiat-fx.json                  cached live USD exchange rates for Buy/Sell
   exodus-sim\history-cache.json            cached/synthetic chart history
   exodus.wallet\                           the test copy's own dummy profile
 %APPDATA%\ExodusTest\relay\                shared same-PC relay (hashed peer records + hashed/sealed transfer inboxes)
 ```
+
+On macOS the same files live under `~/Library/Application Support/ExodusTest/userData/exodus-sim/` and the relay is `~/Library/Application Support/ExodusTest/relay`.
 
 - A fresh `simulation.json` has `"holdings": {}` and `"transactions": []`. That's the zero start.
 - To reset, press **Reset Demo** in the panel, or close the app and delete `exodus-sim\simulation.json` (or the whole `%LOCALAPPDATA%\ExodusTest` folder).
@@ -231,8 +323,8 @@ No. But I get why you'd ask. Running a random `.exe` from GitHub is exactly how 
 **The app:**
 
 - cancels every `http://`, `https://`, `ws://` and `wss://` request coming from its windows (Electron `webRequest.onBeforeRequest`)
-- only fetches public market data from `api.coingecko.com`, `api.coinpaprika.com` and `api.binance.com`
-- if peer sync is enabled, talks to `api.github.com` only to read/write the private hashed peer registry (and local relay folder on the same PC); raw receive addresses are never uploaded
+- only fetches public market data from `api.coingecko.com`, `api.coinpaprika.com` and `api.binance.com`, plus live fiat exchange rates from `open.er-api.com`
+- if peer sync is enabled, talks to `api.github.com` only to read/write the private hashed peer registry (and local relay folder on the same PC); raw receive addresses are never uploaded, and a GitHub token saved in the app stays in `exodus-sim\github-token.txt`
 - refuses to start if `--datadir` doesn't contain `ExodusTest` or points at the real Exodus data folder
 - has no accounts, analytics, telemetry, ads or remote control, and writes only inside its own data folder, the local relay folder and (when enabled) the configured private registry repo
 
@@ -248,9 +340,9 @@ No. But I get why you'd ask. Running a random `.exe` from GitHub is exactly how 
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -Setup "$env:USERPROFILE\Downloads\ExodusTest-Setup.exe"
    ```
 
-   It checks the exe's size and SHA-256, reads the embedded `payload.zip` through .NET reflection, compares all 801 files under `resources\app` byte-for-byte with `install\resources\app` in the repo, scans my source files for RAT-style APIs and lists the network hosts that appear in the code. With the current release it prints 14 `[PASS]` lines and exits with code 0. The script itself is about 260 lines of plain PowerShell, so read it first if you like. It needs the cloned repo, because that's what it compares against.
+   It checks the exe's size and SHA-256, reads the embedded `payload.zip` through .NET reflection, compares all 803 files under `resources\app` byte-for-byte with `install\resources\app` in the repo, scans my source files for RAT-style APIs and lists the network hosts that appear in the code. With the current release, the macOS zip and the dist feed present it prints 45 `[PASS]` lines and exits with code 0. The script itself is about 640 lines of plain PowerShell, so read it first if you like. It needs the cloned repo, because that's what it compares against.
 
-2. **Read the installer source.** `installer/ExodusTestSetup.cs` is a single ~345-line C# WinForms file. You can search it yourself:
+2. **Read the installer source.** `installer/ExodusTestSetup.cs` is a single ~410-line C# WinForms file. You can search it yourself:
 
    ```powershell
    Select-String -Path installer\ExodusTestSetup.cs -Pattern 'HttpClient|WebClient|WebRequest|Download|Registry|Process\.Start|https?://'
@@ -294,7 +386,7 @@ exodus-test/
 │     ├─ app/main/sim-main.js  state file, isolation guard, prices, network blocking, IPC, private hashed peer registry, sealed peer transfers
 │     └─ static/sim/sim.js     panel, USD conversion, balances, transactions, store sync, native Send bridge/fee bridge, peer card
 │        + sim.css             styles for the panel, peer card and native Send bridge
-├─ install/resources/app/      full patched app source that ships in the installer (801 files)
+├─ install/resources/app/      full patched app source that ships in the installer (803 files)
 ├─ tools/
 │  ├─ verify-release.ps1       one-command check of the release exe against this repo
 │  ├─ extract-copy.js          read-only copy of your installed Exodus
@@ -306,7 +398,7 @@ exodus-test/
 └─ package.json
 ```
 
-The large Electron runtime binaries (`ExodusTest.exe`, DLLs, `.pak` files) aren't in git; they come from the official Exodus install and are only packed into the release installer. The full app source (`install/resources/app`, 801 files) is committed so you can compare it with the release. `node_modules/`, `dist/` and `installer/.build/` are ignored.
+The large Electron runtime binaries (`ExodusTest.exe`, DLLs, `.pak` files) aren't in git; they come from the official Exodus install and are only packed into the release installer. The full app source (`install/resources/app`, 803 files) is committed so you can compare it with the release. `node_modules/`, `dist/` and `installer/.build/` are ignored.
 
 ---
 
@@ -367,7 +459,7 @@ Thanks for taking a look, and keep your real keys safe.
 - Built with **AI assistance**, reviewed and tested by me. Expect rough edges and unknown bugs. Test before relying on it for anything.
 - **Not affiliated with Exodus Movement, Inc.** "Exodus" is used only to describe the wallet UI this simulation runs inside. This is an unofficial community/educational project and is not connected to or endorsed by Exodus.
 - **Third-party files:** the installer on the Releases page includes a patched, isolated copy of the official Exodus Desktop 26.12.14 app (including its original proprietary files) so users don't have to install Exodus first. Those original files remain the property of Exodus Movement and their licensors. This repository only distributes my own source changes and the full patched app source for transparency. If Exodus or a rights holder asks for removal of the bundled files, I'll comply.
-- Market data belongs to **CoinGecko**, **CoinPaprika** and **Binance** and is subject to their terms and rate limits.
+- Market data belongs to **CoinGecko**, **CoinPaprika** and **Binance**, and exchange-rate data comes from **open.er-api.com** (ExchangeRate-API); all are subject to their terms and rate limits.
 - **No warranty.** Provided "as is", without warranty of any kind. Use for simulation, testing and education only, not for fraud, scams or misleading anyone.
 - **No RATs, no malware.** Don't buy or install RATs. Read [SECURITY.md](SECURITY.md) and [REVIEW.md](REVIEW.md).
 
