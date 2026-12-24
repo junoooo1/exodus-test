@@ -1464,6 +1464,57 @@
     return total;
   }
 
+  /* ---- Display currency helpers ------------------------------------------ */
+
+  // Native fiat views (portfolio total, wallet values, asset prices, history
+  // charts, Buy/Sell quotes) render in the currency selected under Settings ->
+  // Personalize -> Set Currency. Simulation data is USD-denominated, so rates,
+  // fiat balances and market history have to be published in that display
+  // currency using the live USD -> local FX table.
+  function displayCurrencyUnitType(s) {
+    try {
+      var ut = window.selectors.locale.currencyUnitType(s);
+      if (ut && ut.defaultUnit && ut.defaultUnit.unitName) return ut;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function displayCurrencyCode(s) {
+    var ut = displayCurrencyUnitType(s);
+    if (ut && ut.defaultUnit && ut.defaultUnit.unitName) {
+      return String(ut.defaultUnit.unitName).toUpperCase();
+    }
+    try {
+      var cur = window.selectors.locale.currency(s);
+      var code = cur && (cur.code || cur.name || cur);
+      if (code) return String(code).toUpperCase();
+    } catch (e) { /* ignore */ }
+    return 'USD';
+  }
+
+  function fxForCurrency(code) {
+    var c = String(code || 'USD').toUpperCase();
+    if (c === 'USD') return 1;
+    var v = Number(FIAT_FX[c]);
+    return Number.isFinite(v) && v > 0 ? v : 1;
+  }
+
+  function moneyUnitCode(x) {
+    try {
+      if (!x) return '';
+      var ut = x.unitType;
+      if (ut) {
+        if (ut.defaultUnit && ut.defaultUnit.unitName) return String(ut.defaultUnit.unitName).toUpperCase();
+        if (ut.unitName) return String(ut.unitName).toUpperCase();
+        var str = String(ut);
+        if (str && str !== '[object Object]') return str.toUpperCase();
+      }
+      if (x.defaultUnit && x.defaultUnit.unitName) return String(x.defaultUnit.unitName).toUpperCase();
+      if (x.unitName) return String(x.unitName).toUpperCase();
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
   /* ----------------------------------------------------------------------- */
   /* Native store injection                                                  */
   /* ----------------------------------------------------------------------- */
@@ -1530,7 +1581,26 @@
       };
     });
     if (!Object.keys(ratesUSD).length) return false;
-    window.store.dispatch({ type: 'EVENT_RATES_RATES', payload: { USD: ratesUSD } });
+    // Publish a full rates map for every supported fiat code so native
+    // selectors (pricesByAssetName, fiatRates, tickerPricesSelector) have a
+    // local-currency price for whichever display currency is selected.
+    var payload = {};
+    FIAT_CODES.forEach(function (code) {
+      var fx = fxForCurrency(code);
+      var map = {};
+      Object.keys(ratesUSD).forEach(function (ticker) {
+        var r = ratesUSD[ticker];
+        map[ticker] = {
+          price: r.priceUSD * fx,
+          priceUSD: r.priceUSD,
+          ticker: r.ticker,
+          change24: r.change24,
+          invalid: false
+        };
+      });
+      payload[code] = map;
+    });
+    window.store.dispatch({ type: 'EVENT_RATES_RATES', payload: payload });
     return true;
   }
 
@@ -1666,11 +1736,15 @@
     var b0 = s.balances && s.balances.exodus_0 && s.balances.exodus_0.data;
     var C = b0 && b0.bitcoin && b0.bitcoin.total && b0.bitcoin.total.constructor;
     if (!C || typeof C.create !== 'function') return false;
-    var usdUT;
-    try { usdUT = window.selectors.locale.currencyUnitType(s); } catch (e) { return false; }
-    if (!usdUT || !usdUT.defaultUnit) return false;
-    var usd;
-    try { usd = function (v) { return C.create(Math.max(0, v), usdUT.defaultUnit); }; } catch (e) { return false; }
+    var dispUT = displayCurrencyUnitType(s);
+    if (!dispUT || !dispUT.defaultUnit) return false;
+    var dispCode = displayCurrencyCode(s);
+    var dispFx = fxForCurrency(dispCode);
+    var dispUnit = dispUT.defaultUnit;
+    // Native fiatBalances values are NumberUnits in the selected display
+    // currency. Simulation values are USD, so convert by dispFx before wrapping.
+    var money;
+    try { money = function (v) { return C.create(Math.max(0, v * dispFx), dispUnit); }; } catch (e) { return false; }
 
     var ids = nativeWalletAccountIds(s);
     var assets = getAssets();
@@ -1688,6 +1762,7 @@
       fb.byAssetSource[id] = {};
       fb.byBaseAssetSource[id] = {};
       var total = 0;
+      var baseTotals = {};
       portfolioAssetNames(id).forEach(function (name) {
         var qty = totalUnitsOf(name, id);
         if (qty <= 0) return;
@@ -1697,20 +1772,19 @@
         total += val;
         assetTotals[name] = (assetTotals[name] || 0) + val;
         try {
-          fb.byAssetSource[id][name] = { balance: usd(val) };
+          fb.byAssetSource[id][name] = { balance: money(val) };
           var base = (assets[name] && assets[name].baseAssetName) || name;
-          var prev = fb.byBaseAssetSource[id][base]
-            ? fb.byBaseAssetSource[id][base].balance.toDefaultNumber() : 0;
-          fb.byBaseAssetSource[id][base] = { balance: usd(prev + val) };
+          baseTotals[base] = (baseTotals[base] || 0) + val;
+          fb.byBaseAssetSource[id][base] = { balance: money(baseTotals[base]) };
         } catch (e) { /* skip malformed asset */ }
       });
       grandTotal += total;
-      fb.byWalletAccount[id] = { balance: usd(total) };
+      fb.byWalletAccount[id] = { balance: money(total) };
     });
     Object.keys(assetTotals).forEach(function (name) {
-      try { fb.byAsset[name] = { balance: usd(assetTotals[name]) }; } catch (e) { /* skip */ }
+      try { fb.byAsset[name] = { balance: money(assetTotals[name]) }; } catch (e) { /* skip */ }
     });
-    fb.totals = { balance: usd(grandTotal) };
+    fb.totals = { balance: money(grandTotal) };
 
     window.store.dispatch({ type: 'EVENT_FIATBALANCES_FIATBALANCES', payload: { balances: fb } });
     window.store.dispatch({ type: 'EVENT_FIATBALANCES_OPTIMISTICFIATBALANCES', payload: { balances: fb } });
@@ -1775,7 +1849,10 @@
       };
     });
     var assets = getAssets();
+    var dispCode = displayCurrencyCode(s);
+    var dispFx = fxForCurrency(dispCode);
     var hr = {}, dy = {}, mn = {};
+    var dhr = {}, ddy = {}, dmn = {};
     var count = 0;
     Object.keys(assets).forEach(function (name) {
       var a = assets[name];
@@ -1794,12 +1871,27 @@
       hr[name] = series.hourly;
       dy[name] = series.daily;
       mn[name] = series.minutely;
+      if (Math.abs(dispFx - 1) > 1e-12) {
+        dhr[name] = scaleSeriesMap(series.hourly, dispFx);
+        ddy[name] = scaleSeriesMap(series.daily, dispFx);
+        dmn[name] = scaleSeriesMap(series.minutely, dispFx);
+      } else {
+        dhr[name] = series.hourly;
+        ddy[name] = series.daily;
+        dmn[name] = series.minutely;
+      }
       count++;
     });
     if (!count) return false;
+    // Native marketHistory selects state.marketHistory.data[displayCurrency],
+    // so publish USD plus the selected display currency scaled by its FX rate.
+    var data = { USD: { hourly: hr, daily: dy, minutely: mn } };
+    if (dispCode && dispCode !== 'USD') {
+      data[dispCode] = { hourly: dhr, daily: ddy, minutely: dmn };
+    }
     window.store.dispatch({
       type: 'EVENT_MARKETHISTORY_MARKETHISTORY',
-      payload: { data: { USD: { hourly: hr, daily: dy, minutely: mn } } }
+      payload: { data: data }
     });
     return true;
   }
@@ -2181,6 +2273,9 @@
     if (!s) return;
     SIM.applying = true;
     try {
+      var dispCode = displayCurrencyCode(s);
+      var dispFx = fxForCurrency(dispCode);
+      var currencySig = 'cur:' + dispCode + ':' + dispFx;
       var prices = SIM.market && SIM.market.prices ? SIM.market.prices : null;
       var pricesSig = null;
       if (prices) {
@@ -2188,7 +2283,7 @@
         Object.keys(prices).sort().forEach(function (k) { bits.push(k + ':' + prices[k].price + ':' + prices[k].change24); });
         var ovs = SIM.priceOverrides || {};
         Object.keys(ovs).sort().forEach(function (k) { bits.push('ov:' + k + ':' + ovs[k].price + ':' + ovs[k].change24); });
-        pricesSig = bits.join('|');
+        pricesSig = bits.join('|') + '|' + currencySig;
       }
       var accountIds = SIM.state ? allWalletAccountIds(s) : [];
       var holdingsSig = null;
@@ -2219,7 +2314,7 @@
         })) + '\n' + evBits.join(';');
       }
       var histSig = SIM.history && SIM.history.bySymbol
-        ? String(SIM.history.fetchedAt || 0) + ':' + Object.keys(SIM.history.bySymbol).length + '|ov:' + overrideHistorySig()
+        ? String(SIM.history.fetchedAt || 0) + ':' + Object.keys(SIM.history.bySymbol).length + '|ov:' + overrideHistorySig() + '|' + currencySig
         : null;
 
       var needRates = force || (pricesSig !== null && pricesSig !== SIM.lastSig.prices);
@@ -2406,15 +2501,18 @@
       var s = window.store.getState();
       var assets = window.selectors.assets.all(s) || {};
       var assetNames = Object.keys(assets);
+      var curCode = displayCurrencyCode(s);
+      var curFx = fxForCurrency(curCode);
 
       refreshAssetCatalog(true);
 
       if (enabledSignature(s) !== SIM.lastSig.enabled) need = true;
       if (nativeWalletAccountIds(s).join(',') !== (SIM.lastSig.accountIds || '')) need = true;
 
-      // Rates must mirror live prices for every native asset ticker.
+      // Rates must mirror live prices for every native asset ticker in the
+      // selected display currency (local price = USD price * FX).
       if (SIM.market && SIM.market.prices) {
-        var r = s.rates && s.rates.data && s.rates.data.USD;
+        var r = s.rates && s.rates.data && s.rates.data[curCode];
         if (!r) need = true;
         else {
           for (var i = 0; i < assetNames.length; i++) {
@@ -2427,19 +2525,31 @@
             var gotRate = r[a.ticker];
             if (!gotRate || !(num(gotRate.priceUSD) > 0)) { need = true; break; }
             if (Math.abs(num(gotRate.priceUSD) - wantPrice) > Math.max(1e-12, wantPrice * 1e-9)) { need = true; break; }
+            var wantLocal = wantPrice * curFx;
+            if (Math.abs(num(gotRate.price) - wantLocal) > Math.max(1e-12, Math.abs(wantLocal) * 1e-9)) { need = true; break; }
             var wantChange = num(entry.change24, 0);
             if (Math.abs(num(gotRate.change24, 0) - wantChange) > Math.max(1e-6, Math.abs(wantChange) * 1e-6)) { need = true; break; }
           }
         }
       }
 
-      // Market history Maps must be populated for every asset.
+      // Market history Maps must be populated for every asset in the display
+      // currency and scaled by the current FX rate.
       if (!need) {
-        var hm = s.marketHistory && s.marketHistory.data && s.marketHistory.data.USD;
+        var hm = s.marketHistory && s.marketHistory.data && s.marketHistory.data[curCode];
         var seriesSize = function (m) {
           if (!m) return 0;
           if (typeof m.size === 'number') return m.size;
           return Object.keys(m).length;
+        };
+        var firstSeriesValue = function (m) {
+          if (!m) return null;
+          if (typeof m.values === 'function') {
+            var it = m.values().next();
+            return it && !it.done ? Number(it.value) : null;
+          }
+          var ks = Object.keys(m);
+          return ks.length ? Number(m[ks[0]]) : null;
         };
         if (!hm || !hm.hourly || !hm.daily || !hm.minutely) need = true;
         else {
@@ -2452,6 +2562,19 @@
                 seriesSize(hm.minutely[assetNames[hi]]) < 1) {
               need = true;
               break;
+            }
+          }
+          if (!need && curCode !== 'USD' && Math.abs(curFx - 1) > 1e-12) {
+            var usdHm = s.marketHistory && s.marketHistory.data && s.marketHistory.data.USD;
+            for (var fxhi = 0; fxhi < assetNames.length; fxhi++) {
+              var fxa = assets[assetNames[fxhi]];
+              if (!fxa || !historySymbolForAsset(fxa)) continue;
+              var usdVal = firstSeriesValue(usdHm && usdHm.hourly && usdHm.hourly[assetNames[fxhi]]);
+              var locVal = firstSeriesValue(hm.hourly[assetNames[fxhi]]);
+              if (usdVal > 0 && locVal !== null && Number.isFinite(locVal)) {
+                if (Math.abs(locVal - usdVal * curFx) > Math.max(1e-9, usdVal * curFx * 1e-6)) need = true;
+                break;
+              }
             }
           }
         }
@@ -2516,7 +2639,7 @@
       }
 
       // Fiat totals must match live portfolio value for every portfolio and
-      // across all portfolios.
+      // across all portfolios, in the selected display currency and unit.
       if (!need && SIM.market && SIM.market.prices) {
         var fb = s.fiatBalances && s.fiatBalances.optimisticData;
         if (!fb) need = true;
@@ -2526,14 +2649,17 @@
             var fid = fids[fi];
             var fentry = fb.byWalletAccount && fb.byWalletAccount[fid];
             if (!fentry || !fentry.balance) { need = true; break; }
-            var wantAcc = portfolioTotalUsd(fid);
+            if (moneyUnitCode(fentry.balance) !== curCode) { need = true; break; }
+            var wantAcc = portfolioTotalUsd(fid) * curFx;
             var gotAcc = toDefaultNumber(fentry.balance);
             if (!Number.isFinite(gotAcc) || Math.abs(gotAcc - wantAcc) > Math.max(0.02, wantAcc * 1e-5)) { need = true; break; }
           }
           if (!need) {
-            var expected = portfolioTotalUsdAll();
-            var gotFiat = fb.totals && fb.totals.balance ? toDefaultNumber(fb.totals.balance) : NaN;
-            if (!Number.isFinite(gotFiat) || Math.abs(gotFiat - expected) > Math.max(0.02, expected * 1e-5)) need = true;
+            var expected = portfolioTotalUsdAll() * curFx;
+            var gotTot = fb.totals && fb.totals.balance;
+            var gotFiat = gotTot ? toDefaultNumber(gotTot) : NaN;
+            if (moneyUnitCode(gotTot) !== curCode) need = true;
+            else if (!Number.isFinite(gotFiat) || Math.abs(gotFiat - expected) > Math.max(0.02, expected * 1e-5)) need = true;
           }
         }
       }
@@ -8805,9 +8931,10 @@
   var FIAT_SKIP_ASSETS = { bitcoinregtest: true, bitcointestnet: true, test_cardano: true };
   var FIAT_USD_PEG_TICKERS = { USDT: 1, USDC: 1, DAI: 1, TUSD: 1, USDP: 1, GUSD: 1, FDUSD: 1, USDE: 1, USDS: 1, PYUSD: 1, BUSD: 1, USDD: 1, UST: 1, USDT0: 1, RLUSD: 1, USD1: 1, LUSD: 1, SUSD: 1, CUSD: 1, ZUSD: 1 };
   // Simulated Buy/Sell limits in USD. Every local currency gets the converted
-  // equivalent (e.g. EUR = 29,850 x 0.9365) and limits update when live FX
-  // rates arrive.
-  var FIAT_BUY_MIN = 100;
+  // equivalent (e.g. $30 min / $29,850 max buy -> EUR = x 0.9365) and limits
+  // update when live FX rates arrive. The $30 Buy minimum applies to every
+  // crypto asset.
+  var FIAT_BUY_MIN = 30;
   var FIAT_BUY_MAX = 29850;
   var FIAT_SELL_MIN = 20;
   var FIAT_SELL_MAX = 8000;
@@ -8944,7 +9071,7 @@
       // side: the native selectors intersect provider keys between fiat and
       // crypto assets to decide availability (isAssetBuyIntersection/isOn),
       // and getLimitsByAssets reads fiatAsset.providers[provider]. Limits are
-      // expressed in the selected local currency: $100 min / $29,850 max buy
+      // expressed in the selected local currency: $30 min / $29,850 max buy
       // and $20 min / $8,000 max sell converted from USD at the FX rate.
       var fiatMinBuy = nativeFiatRound2(FIAT_BUY_MIN * fx);
       var fiatMaxBuy = nativeFiatRound2(FIAT_BUY_MAX * fx);
@@ -9006,7 +9133,7 @@
         name: name, ticker: ticker, priceUsd: price,
         minBuy: minBuy, maxBuy: maxBuy, minSell: minSell, maxSell: maxSell
       };
-      sigBits.push(name + ':' + ticker + ':' + price.toPrecision(6) + ':' +
+      sigBits.push(name + ':' + ticker + ':' + price.toPrecision(12) + ':' +
         minBuy + ':' + maxBuy + ':' + minSell + ':' + maxSell);
     });
     nf.assets = out;
@@ -9084,8 +9211,15 @@
       var fiatMaxBuy = nativeFiatRound2(FIAT_BUY_MAX * fx);
       var fiatMinSell = nativeFiatRound2(FIAT_SELL_MIN * fx);
       var fiatMaxSell = nativeFiatRound2(FIAT_SELL_MAX * fx);
-      var cryptoMinBuy = nativeFiatCeil8(FIAT_BUY_MIN / usdPrice);
-      var cryptoMaxBuy = nativeFiatFloor8(FIAT_BUY_MAX / usdPrice);
+      // Crypto-side buy limits must describe the crypto actually received for
+      // the fiat limits (after the provider fee). The native validator compares
+      // round8(fiat / rate) against to.minBuyAmount and treats a larger
+      // to.minBuyAmount as a stricter minimum; using ceil8(30 / price) made
+      // the exact $30 minimum intermittently fail by one satoshi. Matching the
+      // fee-adjusted floor8 used in nativeFiatBuildAssets keeps the fiat limit
+      // authoritative: $30 min / $29,850 max (converted per local currency).
+      var cryptoMinBuy = Math.max(1e-8, nativeFiatFloor8((FIAT_BUY_MIN * (1 - r)) / usdPrice));
+      var cryptoMaxBuy = Math.max(cryptoMinBuy, nativeFiatFloor8((FIAT_BUY_MAX * (1 - r)) / usdPrice));
       var cryptoMinSell = nativeFiatCeil8(FIAT_SELL_MIN / usdPrice);
       var cryptoMaxSell = nativeFiatFloor8(FIAT_SELL_MAX / usdPrice);
       var from = { amount: fromAmt, totalAmount: fromAmt, precision: type === 'buy' ? 2 : 8 };
@@ -9387,10 +9521,23 @@
     if (!nf || nf.publishing) return false;
     if (!SIM.state) return false;
     var now = Date.now();
-    if (!force && now - nf.lastPublish < 900) return false;
+    var assets = null;
+    try { assets = nativeFiatEnsureAssets(); } catch (eAs) { assets = null; }
+    var hasAssets = !!(assets && typeof assets === 'object' && Object.keys(assets).length);
+    // Live price or FX changes alter the provider price maps and limits. Do
+    // not let the 900ms publish throttle leave fiatRamp.assets behind the
+    // native rates/balances: when the asset signature is dirty, publish now so
+    // displayed prices, limits and quotes always come from the same snapshot.
+    if (!force && now - nf.lastPublish < 900) {
+      var preSt = null;
+      try { preSt = nf.store.getState(); } catch (ePre) { preSt = null; }
+      var preAssets = preSt && preSt.fiatRamp && preSt.fiatRamp.assets && preSt.fiatRamp.assets.data;
+      var preHasAssets = !!(preAssets && typeof preAssets === 'object' && Object.keys(preAssets).length);
+      var assetsDirty = hasAssets && (!preHasAssets || nf.assetsPublishedSig !== nf.assetsSig);
+      if (!assetsDirty) return false;
+    }
     nf.publishing = true;
     try {
-      var assets = nativeFiatEnsureAssets();
       var st = nf.store.getState();
       if (!st) return false;
       var dispatch = function (name, payload) {
@@ -9448,7 +9595,6 @@
       var publishedAssets = frState.assets && frState.assets.data && typeof frState.assets.data === 'object'
         ? frState.assets.data : null;
       var assetsMissing = !publishedAssets || Object.keys(publishedAssets).length === 0;
-      var hasAssets = !!(assets && typeof assets === 'object' && Object.keys(assets).length);
       if (hasAssets && (assetsMissing || nf.assetsPublishedSig !== nf.assetsSig)) {
         dispatch('fiatAssets', assets);
         nf.assetsPublishedSig = nf.assetsSig;
@@ -11825,14 +11971,15 @@
         changed = nativeFiatApplyFx(payload.fx);
       }
       if (SIM.ready) {
-        // Live FX updates change every local currency limit and provider price
-        // map; republish the fiat assets so the native Buy/Sell UI refreshes.
+        // Live FX updates change every local currency limit, provider price
+        // map, display-currency rates, fiat totals and chart history.
         try {
           if (changed) nativeFiatEnsureAssets();
           installNativeFiatBridge();
           nativeFiatPublish(true);
         } catch (eFx) { /* ignore */ }
         if (changed) {
+          try { applyAll(true); } catch (eFxAll) { /* ignore */ }
           try { if (SIM.add.open) renderAddDynamic(); else nativeViewRefresh(); } catch (eFx2) { /* ignore */ }
         }
       }

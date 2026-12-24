@@ -3,10 +3,10 @@
   "version": "1.3.2",
   "release_tag": "v1.3.2",
   "asset": "ExodusTest-Setup.exe",
-  "asset_size_bytes": 190758912,
-  "asset_sha256": "ce9b2b72644f2a57fdb2868466645f9e49e1aadeb1d3f8ca786750cb42d72f1d",
-  "embedded_payload_zip_size_bytes": 190379694,
-  "embedded_payload_zip_sha256": "1bdb3a913eed639378c6028bc62feeb4cdc023492e669e8fc63cd79804be3399",
+  "asset_size_bytes": 190760960,
+  "asset_sha256": "4fd6cfb63e9e75c706a6b9278fcd1c49fdc55f2fb39f2fbc96c1e7a10b0ac43a",
+  "embedded_payload_zip_size_bytes": 190381632,
+  "embedded_payload_zip_sha256": "5c6f27a7a314fc07a8125c0b436c13246e6b8e86c7f36961f8d42543fe5b84ad",
   "base_application": "Exodus Desktop 26.12.14 (official Windows installation) for Windows; Electron 41.0.3 darwin-arm64 (official Electron release) for macOS",
   "base_app_asar_sha256": "99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df",
   "default_profile": "Zero start: no holdings and no simulated transactions on a fresh profile. Press Insert (or Cmd+K on macOS) to open the Add Transaction / Balances panel.",
@@ -21,8 +21,8 @@
         "change": "prepends sim-main.js require; allows the --updated relaunch flag"
       },
       "src/app/ui/index.js": {
-        "sha256": "0305b74fd9e6a2a393b7943c92a3c966e4d4feb5e600b01025e2c6b667dac200",
-        "change": "exposes webpack require + pre-render hydration hook; relaxes only simulated Send balance/fee checks; adds LTC badge icon; allows deleting non-original portfolios while protecting the original portfolio; forces simulated fiat Buy/Sell availability and guards fiat reducers against empty or unavailable responses (no location alert)"
+        "sha256": "c6aab1448ff930845d95f6f1b0b31863a74ad86297c5c1e013acbe9912846b4b",
+        "change": "exposes webpack require + pre-render hydration hook; relaxes only simulated Send balance/fee checks; adds LTC badge icon; allows deleting non-original portfolios while protecting the original portfolio; forces simulated fiat Buy/Sell availability and guards fiat reducers against empty or unavailable responses (no location alert); updates the native Portfolio allocation donut when dataset/assets/active wallet/balance/activity change so real portfolios render a colored allocation circle; disables the native market-history currency stub observer so simulated converted history maps persist"
       },
       "src/static/exodus-prod.html": {
         "sha256": "a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49",
@@ -45,7 +45,7 @@
       "src/app/main/sim-updater.js": "2062415c2b7f814ab8e186862ff6f737bbe819b07e59796fb577ec7addbdf3fb",
       "src/app/main/app-version.json": "1f3c7f189b34906ba6dddb618e02e91b9bbc6f3260c39281e0111bee383b2bdd",
       "src/static/sim/sim.css": "098979ea99552ba0764bbe623377a8287ec2e3bd2d09282af7e6024cbee74394",
-      "src/static/sim/sim.js": "320563cbe701ed899a7dd3ce2151cbbbca38dd9cd972517c89aad4b0216f7f69"
+      "src/static/sim/sim.js": "432d8aa3b965d3d8962561d171418b37c93dfd952aaf2f0e38bc56198f871ee6"
     },
     "build_time_generated_files": [
       "src/app/main/sim-embedded-token.dat",
@@ -88,15 +88,20 @@
     "embedded_github_token_auto_auth_tested": true,
     "embedded_github_token_not_in_public_source": true,
     "tracked_users_list_hidden_tested": true,
+    "native_fiat_buy_min_30_usd_live_fx_tested": true,
+    "native_fiat_buy_presets_100_500_max_tested": true,
+    "native_fiat_instant_loading_tested": true,
+    "display_currency_all_42_converted_tested": true,
+    "portfolio_allocation_donut_colored_tested": true,
     "authenticode": "NotSigned",
     "macos_signing": "ad-hoc signed with rcodesign 0.29.0, not Developer ID signed, not notarized",
     "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS arm64 bundle was cross-built and statically verified on Windows and confirmed working on a real Apple Silicon Mac (v1.3.2 Mac peer published to the registry and delivered a live transfer to Windows). The embedded GitHub token is encrypted at rest (AES-256-GCM) inside the release artifacts; because the app decrypts it unattended, the key shares ship inside the bundle too, so this protects against plaintext/casual extraction rather than being a guarantee against a determined reverse engineer."
   },
-  "notes": "v1.3.2: distributed builds now embed the private registry token encrypted at build time (AES-256-GCM with a per-build random key split into shares in gitignored files shipped only inside the app bundle; never in the public repo), so publishing and Windows <-> Mac peer sending work without pasting a token while a saved in-app token or env token still overrides it; the Insert panel Exodus Test People card no longer shows the Tracked Exodus Test users count or peer list (publishing, matching and delivery unchanged); diagnostics name the built-in app token; v1.3.0 and v1.3.1 clients auto-update on Windows and macOS with data preserved. Staking is still pending.",
+  "notes": "v1.3.2: distributed builds embed the private registry token encrypted at build time (AES-256-GCM with a per-build random key split into shares in gitignored files shipped only inside the app bundle; never in the public repo), so publishing and Windows <-> Mac peer sending work without pasting a token while a saved in-app token or env token still overrides it; the Insert panel Exodus Test People card no longer shows the Tracked Exodus Test users count or peer list (publishing, matching and delivery unchanged); diagnostics name the built-in app token; display currency selection converts simulated balances, prices, charts, history, Buy/Sell values, limits and the Portfolio allocation donut for all 42 currencies; the allocation donut renders colored for real single-asset and small-value portfolios; Buy accepts 30 USD minimum and 29,850 USD maximum converted per local currency while keeping the native $100 | $500 | MAX preset layout (MIN with converted amount when the converted minimum exceeds 100 local units); Buy page simulated assets, limits and quotes load immediately with fee-adjusted quote limits; v1.3.0 and v1.3.1 clients auto-update on Windows and macOS with data preserved. Staking is still pending.",
   "macos_asset": "ExodusTest-arm64-mac.zip",
   "macos_source_zip": "ExodusTest-1.3.2-arm64-mac.zip",
-  "macos_asset_size_bytes": 168725670,
-  "macos_asset_sha256": "b361604c8038c71de5ef2081ec63b73056145975b1f8c3b3deff452cb72d6e45",
+  "macos_asset_size_bytes": 168727679,
+  "macos_asset_sha256": "3c6c420e916578ca1c443d0dd2f69912127ace2be40d5629a1e01a3ae0e0346f",
   "macos_runtime": "Electron 41.0.3 darwin-arm64 (official release), ad-hoc signed with rcodesign 0.29.0, not notarized",
   "macos_minimum_version": "12.0 (macOS Monterey or newer)",
   "macos_architecture": "Apple Silicon arm64 only",

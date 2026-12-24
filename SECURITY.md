@@ -48,14 +48,14 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 
   ```powershell
   Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
-  # ce9b2b72644f2a57fdb2868466645f9e49e1aadeb1d3f8ca786750cb42d72f1d
+  # 4fd6cfb63e9e75c706a6b9278fcd1c49fdc55f2fb39f2fbc96c1e7a10b0ac43a
 
   (Get-Item .\ExodusTest-Setup.exe).Length
-  # 190758912 bytes
+  # 190760960 bytes
   ```
 
-  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,725,670 bytes, SHA-256
-  `b361604c8038c71de5ef2081ec63b73056145975b1f8c3b3deff452cb72d6e45`.
+  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,727,679 bytes, SHA-256
+  `3c6c420e916578ca1c443d0dd2f69912127ace2be40d5629a1e01a3ae0e0346f`.
 
   The current hashes/sizes are also in the release notes and
   `installer/release-manifest.json`. If they differ, **do not run it**.
@@ -114,8 +114,8 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
 6. **Or build from source** — after `npm run extract`, compare `install/resources/app` with your
    official Exodus `app.asar` (SHA-256 printed by the extract script; base hash
    `99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df`).
-   For v1.3.2 the embedded payload hash (`1bdb3a913eed639378c6028bc62feeb4cdc023492e669e8fc63cd79804be3399`,
-   190,379,694 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
+   For v1.3.2 the embedded payload hash (`5c6f27a7a314fc07a8125c0b436c13246e6b8e86c7f36961f8d42543fe5b84ad`,
+   190,381,632 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
    app source files plus the two gitignored encrypted token files, checked by
    `tools/check-embedded-token.js` without printing the token value.
 

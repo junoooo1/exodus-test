@@ -17,6 +17,10 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 - **Built-in registry access in every distributed build (encrypted at rest):** each v1.3.2 Windows and macOS build carries the fine-grained GitHub token for `junoooo1/exodus-test-registry`, encrypted with AES-256-GCM under a per-build random key split into shares. Both generated files are gitignored and never committed to this public repo; the app decrypts the token only in memory in the main process, so publishing and Windows ↔ Mac peer sending work without pasting a token on each machine. A saved in-app token or `EXODUS_TEST_GITHUB_TOKEN` still takes precedence. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
 - **Tracked Exodus Test users list hidden:** the **Exodus Test People** card in the `Insert` panel no longer shows the "Tracked Exodus Test users" count or peer list. Your own display name, peer ID, receive-address picker, token controls, sync status, **Refresh Now** and **Publish Now** remain, and peer publishing, matching and delivery still work as before.
 - **Token diagnostics updated:** the People card names the built-in app token as an auth source and diagnostics line, next to the existing status pills (`GitHub connected`, `GitHub token rejected`, etc.).
+- **Display currency now converts everything:** selecting any of the 42 fiat display currencies converts simulated balances, prices, charts, history, Buy/Sell values, limits and the Portfolio allocation donut instead of showing USD values or blank totals.
+- **Colored Portfolio allocation donut:** real portfolios, including single-asset and small-value ones, render the colored allocation circle instead of an empty white ring; price, FX and portfolio changes refresh it even when the fiat total is unchanged.
+- **Buy minimum $30 / maximum $29,850, converted per local currency:** the simulator publishes 30 USD and 29,850 USD limits converted with live FX (EUR 28.09, SEK 315.40, JPY 4,854.45, ...). The native Buy presets keep the `$100 | $500 | MAX` layout (`$100`/`$500` in local units, `MAX` = converted 29,850), typing the converted minimum (e.g. `30` in USD) is accepted, and below-min/above-max amounts show the native validation errors. When the converted minimum exceeds 100 local units, the first preset shows `MIN` with the converted amount because 100 would be below the minimum.
+- **Buy page loads instantly and validates reliably:** simulated fiat assets, provider limits and quotes are published before the page opens, so it no longer sits on fallback values or appears seconds later; crypto-side quote limits are fee-adjusted to match the fiat limits so the exact minimum/maximum do not fail by one satoshi. Market-history currency stubs are no longer pushed over the simulation's converted history.
 - **Updater/feed compatibility kept:** v1.3.0 and v1.3.1 clients on Windows and macOS auto-update to v1.3.2 with portfolios, settings and `--datadir` preserved.
 - **Confirmed working on a real Mac:** the macOS arm64 build published its peer record to the registry and delivered live transfers to Windows (in addition to the static bundle checks). It remains ad-hoc signed and not notarized.
 - **Still pending:** staking is not fixed in this release. Full history is in [CHANGELOG.md](CHANGELOG.md).
@@ -110,8 +114,8 @@ You don't need Node.js, Git, build tools or an existing Exodus install for eithe
    | | |
    | --- | --- |
    | File | `ExodusTest-Setup.exe` |
-   | Size | `190,758,912` bytes (~181.9 MB) |
-   | SHA-256 | `ce9b2b72644f2a57fdb2868466645f9e49e1aadeb1d3f8ca786750cb42d72f1d` |
+   | Size | `190,760,960` bytes (~181.9 MB) |
+   | SHA-256 | `4fd6cfb63e9e75c706a6b9278fcd1c49fdc55f2fb39f2fbc96c1e7a10b0ac43a` |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the file.
 3. Run it and click **Install & Launch**. You need about 450 MB of free disk space and no admin rights. The app installs to `%LOCALAPPDATA%\Programs\ExodusTest`, with **Exodus Test** shortcuts on your Desktop and Start Menu.
@@ -143,8 +147,8 @@ Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [
    | | |
    | --- | --- |
    | File | `ExodusTest-arm64-mac.zip` (`ExodusTest.app` inside) |
-   | Size | `168,725,670` bytes (~160.9 MB) |
-   | SHA-256 | `b361604c8038c71de5ef2081ec63b73056145975b1f8c3b3deff452cb72d6e45` |
+   | Size | `168,727,679` bytes (~160.9 MB) |
+   | SHA-256 | `3c6c420e916578ca1c443d0dd2f69912127ace2be40d5629a1e01a3ae0e0346f` |
    | Requirements | macOS 12 Monterey or newer, Apple Silicon (arm64) only |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the app.
@@ -244,7 +248,7 @@ The patches are written for Exodus Desktop 26.12.14. Other Exodus versions proba
 - **Simulated transactions:** each row shows the asset, direction, amount, USD value, date and a shortened TX ID. Use **Edit** or **Delete** on any row. Incoming transactions show as pending for about 60 seconds before confirming, while balances are credited right away. Outgoing transactions won't push a balance below zero.
 - **Start over:** **Reset Demo** wipes all simulated balances and transactions back to zero.
 - **Send:** the wallet's native Send flow works visually and is recorded as a simulated outgoing transaction. Nothing is sent to any blockchain. Pasting another Exodus Test profile's receive address sends fake coins to that profile through the same native Send flow (no extra peer screen or hint): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds before `Sent!`, and the recipient gets them about 2 seconds later with the native `Receiving...` toast and the standard 60-second pending flow. Pasting your own address shows the own-address warning. If the address is neither your own nor a registered Exodus Test peer, the app shows a clear warning instead of pretending the transfer was delivered. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
-- **Buy and Sell (simulated):** open the native **Buy and Sell** screen to buy fake crypto with simulated fiat or sell fake crypto for simulated USD cash. Every Exodus crypto asset and all 42 local currencies are selectable; the Buy max is 29,850.00 USD converted live into the selected currency. No real payment, card, bank or blockchain transaction is ever made.
+- **Buy and Sell (simulated):** open the native **Buy and Sell** screen to buy fake crypto with simulated fiat or sell fake crypto for simulated USD cash. Every Exodus crypto asset and all 42 local currencies are selectable. Buy accepts a minimum of $30.00 USD and a maximum of $29,850.00 USD, both converted live into the selected local currency; the presets keep the native `$100 | $500 | MAX` layout (first preset is `MIN` with the converted minimum when it exceeds 100 local units, and typing an amount such as `30` in USD is accepted). Display-currency selection converts balances, prices, charts, history, Buy/Sell values and the allocation donut. No real payment, card, bank or blockchain transaction is ever made.
 - **Charts:** live prices and candles feed the native price chart.
 
 ---

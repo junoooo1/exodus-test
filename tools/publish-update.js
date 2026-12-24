@@ -136,6 +136,41 @@ function uploadAsset(uploadUrl, token, filePath, name, contentType) {
   });
 }
 
+function verifyEmbeddedTokenForRelease() {
+  const mainDir = path.join(ROOT, 'install', 'resources', 'app', 'src', 'app', 'main');
+  const dat = path.join(mainDir, 'sim-embedded-token.dat');
+  const key = path.join(mainDir, 'sim-embedded-key.js');
+  const legacy = path.join(mainDir, 'sim-embedded-token.txt');
+  const secretSrc = path.join(ROOT, 'build-cache', 'embedded-github-token.txt');
+  if (!fs.existsSync(dat) || !fs.existsSync(key)) {
+    throw new Error('Encrypted embedded GitHub token files are missing from the app copy; refusing to publish.');
+  }
+  if (fs.existsSync(legacy)) {
+    throw new Error('Legacy plaintext sim-embedded-token.txt exists in the app copy; refusing to publish.');
+  }
+  const args = [path.join(ROOT, 'tools', 'check-embedded-token.js'), dat, key];
+  let secret = '';
+  if (fs.existsSync(secretSrc)) {
+    secret = fs.readFileSync(secretSrc, 'utf8').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+    secret = secret.replace(/^Bearer\s+/i, '').replace(/^token\s+/i, '').trim();
+    args.push('--match', secretSrc);
+  }
+  const r = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
+  let parsed = null;
+  try { parsed = JSON.parse(String(r.stdout || '').trim().split(/\r?\n/).pop()); } catch (_) {}
+  if (!parsed || !parsed.ok || parsed.matches === false) {
+    throw new Error('Embedded GitHub token verification failed; refusing to publish. ' + (parsed && parsed.error ? parsed.error : ''));
+  }
+  if (secret) {
+    for (const file of [dat, key]) {
+      if (fs.readFileSync(file, 'utf8').includes(secret)) {
+        throw new Error('Plaintext token literal found in ' + path.basename(file) + '; refusing to publish.');
+      }
+    }
+  }
+  console.log('[publish] Embedded GitHub token verified: AES-256-GCM, length ' + parsed.length + ', split key shares present, no plaintext literal.');
+}
+
 function noteBullets(text, fallback) {
   const lines = String(text || '').split(/\r?\n/);
   const bullets = [];
@@ -184,6 +219,11 @@ async function main() {
   }
   if (!fs.existsSync(SETUP)) throw new Error('Missing Windows setup: ' + SETUP);
   if (!fs.existsSync(macZip)) throw new Error('Missing macOS zip: ' + macZip);
+
+  // Every outgoing build must carry the encrypted build-time registry token
+  // (AES-256-GCM ciphertext + per-build split key module, both gitignored).
+  // Refuse to write a release feed or publish artifacts if that is not true.
+  verifyEmbeddedTokenForRelease();
 
   const setupSize = fs.statSync(SETUP).size;
   const setupSha = sha256(SETUP);
@@ -252,6 +292,13 @@ async function main() {
     writeJson(MANIFEST, manifest);
     console.log('Manifest updated:', MANIFEST);
   }
+
+  // Verify the actual artifacts (Windows payload + macOS zip) contain the
+  // encrypted build-time token and match the manifest/source before anything
+  // is published. verify-release.ps1 decrypts the embedded token in both
+  // artifacts without printing it and rejects plaintext token literals.
+  console.log('[publish] Verifying release artifacts and embedded encrypted token...');
+  run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools\\verify-release.ps1']);
 
   if (!has('--publish')) {
     console.log('Dry run complete. Re-run with --publish to create/update the GitHub release.');

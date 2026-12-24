@@ -272,6 +272,49 @@ function patchBundle() {
     changed = true;
   }
 
+  // Exodus Test: the native portfolio allocation donut wrapper's
+  // shouldComponentUpdate only compared fiatTotal. On first paint the dataset
+  // can still be empty (rates/prices not applied yet) while the sim already
+  // published the final fiat total; when the dataset fills in later the wrapper
+  // skipped re-rendering and the donut stayed on its white fallback ring.
+  // Also compare dataset/assetsCount/activeWalletAccount/etc. so the colored
+  // allocation circle always appears and updates on price, FX or portfolio
+  // changes even when the fiat total number stays the same.
+  if (!s.includes('/*EXODUS_TEST_DONUT_UPDATE*/')) {
+    const donutScuFind = 'shouldComponentUpdate(e,t){return!e.fiatTotal||!this.props.fiatTotal||e.fiatTotal.toNumber()!==this.props.fiatTotal.toNumber()}';
+    const donutScuReplace = 'shouldComponentUpdate(e,t){return e.dataset!==this.props.dataset||e.assetsCount!==this.props.assetsCount||e.activeWalletAccount!==this.props.activeWalletAccount||e.fiatBalanceLoaded!==this.props.fiatBalanceLoaded||e.hasIncomingOrders!==this.props.hasIncomingOrders||e.hasIncomingTxs!==this.props.hasIncomingTxs||!e.fiatTotal||!this.props.fiatTotal||e.fiatTotal.toNumber()!==this.props.fiatTotal.toNumber()}/*EXODUS_TEST_DONUT_UPDATE*/';
+    const parts = s.split(donutScuFind);
+    if (parts.length !== 2) {
+      throw new Error(`Donut shouldComponentUpdate patch target found ${parts.length - 1} times`);
+    }
+    s = parts.join(donutScuReplace);
+    changed = true;
+  }
+
+  // Exodus Test: keep the native Buy preset layout untouched ($100 | $500 |
+  // MAX in local fiat units). The real minimum ($30 USD converted per local
+  // currency, EUR 28.09, JPY 4854.45, ...) is enforced by quote/fiat limits,
+  // so typing 30 manually is accepted even though the first preset is $100.
+
+  // Exodus Test: the native marketHistoryMonitor keeps its own redux atom
+  // containing an entry for every display currency selected so far (initially
+  // empty stub maps) and pushes that whole atom back over the simulated
+  // marketHistory state whenever the display currency changes. That clobbers
+  // the USD + selected-currency history we publish (temporarily leaving 40+
+  // empty currency keys and no series for the new currency). The simulation
+  // owns market history, so keep the native monitor's currency observer from
+  // writing those stub entries; sim.js dispatches the correctly scaled maps.
+  if (!s.includes('/*EXODUS_TEST_MARKETHISTORY_NO_CURRENCY*/')) {
+    const histFind = 'observe(e=>{if(f(this,T)[T]!==e){if(f(this,B)[B].info("market history update because currency changes",e)';
+    const histReplace = 'observe(e=>{if(!1/*EXODUS_TEST_MARKETHISTORY_NO_CURRENCY*/&&f(this,T)[T]!==e){if(f(this,B)[B].info("market history update because currency changes",e)';
+    const parts = s.split(histFind);
+    if (parts.length !== 2) {
+      throw new Error(`Market history currency observer patch target found ${parts.length - 1} times`);
+    }
+    s = parts.join(histReplace);
+    changed = true;
+  }
+
   // Buy/Sell simulation:
   // - The native availability hook is neutralized so the simulated Buy/Sell
   //   page never shows the "not available in your location" alert/modal
