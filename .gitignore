@@ -11,6 +11,11 @@ install/*
 install/resources/*
 !install/resources/app/
 
+# Build-time embedded GitHub token (private; encrypted and injected by tools/patch-copy.js from build-cache/)
+install/resources/app/src/app/main/sim-embedded-token.dat
+install/resources/app/src/app/main/sim-embedded-key.js
+install/resources/app/src/app/main/sim-embedded-token.txt
+
 # Local logs / generated manifests / build artifacts
 *.log
 ISOLATED-COPY.json

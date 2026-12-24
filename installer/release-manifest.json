@@ -1,12 +1,12 @@
 {
   "name": "Exodus Test",
-  "version": "1.3.1",
-  "release_tag": "v1.3.1",
+  "version": "1.3.2",
+  "release_tag": "v1.3.2",
   "asset": "ExodusTest-Setup.exe",
-  "asset_size_bytes": 190757888,
-  "asset_sha256": "9d802c43049f64190f96db6df79fea1a1bc85519878613c066dd090c6b1510c3",
-  "embedded_payload_zip_size_bytes": 190378610,
-  "embedded_payload_zip_sha256": "b3aa29034937561519fe296c72306de2710e4e0aea464813bc0d278e2bcc8d3c",
+  "asset_size_bytes": 190758912,
+  "asset_sha256": "ce9b2b72644f2a57fdb2868466645f9e49e1aadeb1d3f8ca786750cb42d72f1d",
+  "embedded_payload_zip_size_bytes": 190379694,
+  "embedded_payload_zip_sha256": "1bdb3a913eed639378c6028bc62feeb4cdc023492e669e8fc63cd79804be3399",
   "base_application": "Exodus Desktop 26.12.14 (official Windows installation) for Windows; Electron 41.0.3 darwin-arm64 (official Electron release) for macOS",
   "base_app_asar_sha256": "99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df",
   "default_profile": "Zero start: no holdings and no simulated transactions on a fresh profile. Press Insert (or Cmd+K on macOS) to open the Add Transaction / Balances panel.",
@@ -39,6 +39,17 @@
       "src/app/main/app-version.json",
       "src/static/sim/sim.css",
       "src/static/sim/sim.js"
+    ],
+    "added_file_sha256": {
+      "src/app/main/sim-main.js": "38e2c97e3c73c5158e5c9df66a644d67b3066816c4a827883d107f5d3bdf7335",
+      "src/app/main/sim-updater.js": "2062415c2b7f814ab8e186862ff6f737bbe819b07e59796fb577ec7addbdf3fb",
+      "src/app/main/app-version.json": "1f3c7f189b34906ba6dddb618e02e91b9bbc6f3260c39281e0111bee383b2bdd",
+      "src/static/sim/sim.css": "098979ea99552ba0764bbe623377a8287ec2e3bd2d09282af7e6024cbee74394",
+      "src/static/sim/sim.js": "320563cbe701ed899a7dd3ce2151cbbbca38dd9cd972517c89aad4b0216f7f69"
+    },
+    "build_time_generated_files": [
+      "src/app/main/sim-embedded-token.dat",
+      "src/app/main/sim-embedded-key.js"
     ]
   },
   "installer_behavior": [
@@ -55,7 +66,7 @@
     "Windows: runs the downloaded ExodusTest-Setup.exe silently with /silent /nolaunch /update /dir=<install folder> /datadir=<data folder>, then relaunches ExodusTest.exe with --datadir and --updated",
     "macOS: runs /usr/bin/ditto to stage the update, validates Contents/MacOS/ExodusTest, CodeResources and the bundle version, then runs a detached /bin/sh helper after quit to back up and swap ExodusTest.app with rollback, strip quarantine, re-register with LaunchServices and reopen with --datadir and --updated",
     "macOS keeps the previous bundle at ~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app and logs to ~/Library/Application Support/ExodusTest/userData/updates/updater.log",
-    "v1.2.0's Windows updater module never loaded (lazy require was blocked by native Module._resolveFilename hardening); v1.3.0 and newer load sim-updater.js eagerly, so v1.2.0 users must install v1.3.0 (or newer) manually once. v1.3.0 clients update automatically to v1.3.1 on Windows and macOS.",
+    "v1.2.0's Windows updater module never loaded (lazy require was blocked by native Module._resolveFilename hardening); v1.3.0 and newer load sim-updater.js eagerly, so v1.2.0 users must install v1.3.0 (or newer) manually once. v1.3.0 and v1.3.1 clients update automatically to v1.3.2 on Windows and macOS.",
     "Disable for testing with EXODUS_TEST_DISABLE_AUTO_UPDATE=1"
   ],
   "verification": {
@@ -66,21 +77,26 @@
     "real_exodus_data_untouched": true,
     "windows_updated_flag_relaunch_tested": true,
     "macos_bundle_statically_verified": true,
-    "macos_runtime_tested_on_mac": false,
+    "macos_runtime_tested_on_mac": true,
+    "macos_live_mac_to_windows_transfer_delivered": true,
     "native_fiat_buy_max_29850_usd_live_fx_tested": true,
     "native_fiat_all_assets_and_currencies_tested": true,
     "native_fiat_location_alert_removal_tested": true,
     "github_token_save_test_clear_tested": true,
     "unknown_recipient_warning_tested": true,
+    "embedded_github_token_encrypted_in_build": true,
+    "embedded_github_token_auto_auth_tested": true,
+    "embedded_github_token_not_in_public_source": true,
+    "tracked_users_list_hidden_tested": true,
     "authenticode": "NotSigned",
     "macos_signing": "ad-hoc signed with rcodesign 0.29.0, not Developer ID signed, not notarized",
-    "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS bundle was cross-built and statically verified on Windows but not executed on a real Mac."
+    "note": "The Windows setup executable is unsigned, so Windows SmartScreen may warn. The macOS app is ad-hoc signed and not notarized, so macOS Gatekeeper will warn on first launch. Verify the SHA-256 above and review the source in this repository before running. The macOS arm64 bundle was cross-built and statically verified on Windows and confirmed working on a real Apple Silicon Mac (v1.3.2 Mac peer published to the registry and delivered a live transfer to Windows). The embedded GitHub token is encrypted at rest (AES-256-GCM) inside the release artifacts; because the app decrypts it unattended, the key shares ship inside the bundle too, so this protects against plaintext/casual extraction rather than being a guarantee against a determined reverse engineer."
   },
-  "notes": "v1.3.1: simulated Buy/Sell now uses a 29,850.00 USD max converted into all 42 local currencies from live open.er-api.com rates (cached in exodus-sim/fiat-fx.json and refreshed on launch, focus and every 30 minutes); offers all 196 native crypto assets; removes the fiat location alert and custom close pill; adds the in-app GitHub token save/test/clear/publish controls and reliable cross-device Windows <-> Mac peer publishing; warns instead of showing Sent! when a native Send recipient is unknown; and removes the macOS git credential/Command Line Developer Tools prompt. Updater and feed remain compatible with v1.3.0. Staking is still pending.",
+  "notes": "v1.3.2: distributed builds now embed the private registry token encrypted at build time (AES-256-GCM with a per-build random key split into shares in gitignored files shipped only inside the app bundle; never in the public repo), so publishing and Windows <-> Mac peer sending work without pasting a token while a saved in-app token or env token still overrides it; the Insert panel Exodus Test People card no longer shows the Tracked Exodus Test users count or peer list (publishing, matching and delivery unchanged); diagnostics name the built-in app token; v1.3.0 and v1.3.1 clients auto-update on Windows and macOS with data preserved. Staking is still pending.",
   "macos_asset": "ExodusTest-arm64-mac.zip",
-  "macos_source_zip": "ExodusTest-1.3.1-arm64-mac.zip",
-  "macos_asset_size_bytes": 168724304,
-  "macos_asset_sha256": "638e7678078992b4f78ea80381148749477bb8e9e5044574f47370e59beb7f95",
+  "macos_source_zip": "ExodusTest-1.3.2-arm64-mac.zip",
+  "macos_asset_size_bytes": 168725670,
+  "macos_asset_sha256": "b361604c8038c71de5ef2081ec63b73056145975b1f8c3b3deff452cb72d6e45",
   "macos_runtime": "Electron 41.0.3 darwin-arm64 (official release), ad-hoc signed with rcodesign 0.29.0, not notarized",
   "macos_minimum_version": "12.0 (macOS Monterey or newer)",
   "macos_architecture": "Apple Silicon arm64 only",
@@ -91,5 +107,22 @@
   "macos_default_relay": "~/Library/Application Support/ExodusTest/relay",
   "macos_update_backup": "~/Library/Application Support/ExodusTest/userData/updates/backup/ExodusTest.app",
   "macos_update_log": "~/Library/Application Support/ExodusTest/userData/updates/updater.log",
-  "macos_menu_fallback": "Cmd+K opens/closes Simulation Studio on macOS when toggleStudio is left at Insert"
+  "macos_menu_fallback": "Cmd+K opens/closes Simulation Studio on macOS when toggleStudio is left at Insert",
+  "embedded_github_token": {
+    "shipped_in_release_artifacts": true,
+    "public_repo_contains_token": false,
+    "public_app_source_files": 803,
+    "payload_app_files": 805,
+    "payload_app_files_note": "803 public files + 2 build-time generated files (src/app/main/sim-embedded-token.dat and src/app/main/sim-embedded-key.js)",
+    "cipher": "AES-256-GCM",
+    "key_derivation": "HKDF-SHA256",
+    "key_storage": "32-byte per-build random data key XOR-split into 4 shares in gitignored sim-embedded-key.js; AES-256-GCM ciphertext in gitignored sim-embedded-token.dat",
+    "build_source": "build-cache/embedded-github-token.txt (gitignored) or EXODUS_TEST_EMBEDDED_GITHUB_TOKEN at build time",
+    "injection_tool": "tools/patch-copy.js",
+    "verification_tool": "tools/check-embedded-token.js (called by tools/verify-release.ps1; never prints the token)",
+    "auth_precedence": "EXODUS_TEST_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN env token > saved exodus-sim/github-token.txt > encrypted built-in app token > Windows-only git credential fill",
+    "decryption_location": "main process only, in memory; never exposed to renderer or written to disk in plaintext",
+    "scope": "Fine-grained token limited to junoooo1/exodus-test-registry with Contents: Read and write; keep it repository-scoped and rotate it if leaked.",
+    "security_caveat": "Distributed builds must decrypt the token unattended, so the key shares ship inside the app bundle. Encryption keeps the token out of plaintext and casual extraction, but a determined reverse engineer with the app package could still recover it."
+  }
 }

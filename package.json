@@ -1,6 +1,6 @@
 {
   "name": "exodus-test-builder",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "private": true,
   "description": "Exodus Test isolated wallet simulation: full source, source build tools, and standalone installer builder. The original Exodus installation is read-only.",
   "scripts": {

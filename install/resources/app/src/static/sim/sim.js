@@ -2770,28 +2770,6 @@
     }, isError ? 10000 : 5000);
   }
 
-  // Peer records and identity snapshots split addresses by native portfolio
-  // (exodus_0, exodus_1, ...); accept the legacy flat map too.
-  function flattenPeerAccountMap(map) {
-    var out = {};
-    if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
-    var keys = Object.keys(map);
-    var nested = keys.some(function (k) {
-      return WALLET_ACCOUNT_RE.test(k) && map[k] && typeof map[k] === 'object' && !Array.isArray(map[k]);
-    });
-    if (!nested) {
-      out.exodus_0 = {};
-      keys.forEach(function (k) { out.exodus_0[k] = map[k]; });
-      return out;
-    }
-    keys.forEach(function (k) {
-      if (!WALLET_ACCOUNT_RE.test(k)) return;
-      var v = map[k];
-      if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = v;
-    });
-    return out;
-  }
-
   function peerIdentityAddressAccounts(identity) {
     var out = {};
     if (!identity || typeof identity !== 'object') return out;
@@ -3068,6 +3046,7 @@
         var repo = sync.repo || 'junoooo1/exodus-test-registry';
         var authSrc = sync.authSource === 'token-file' ? 'saved token on this computer'
           : sync.authSource === 'env' ? 'environment token'
+          : sync.authSource === 'embedded' ? 'built-in app token'
           : sync.authSource === 'git-credential' ? 'Git Credential Manager'
           : 'none';
         line('Private registry: ' + repo + ' @ ' + (sync.branch || 'main') + '.', '');
@@ -3080,7 +3059,9 @@
           line('Paste a GitHub token below and click Save Token. On a Mac this is the only way to publish; the token is stored only on this computer, and no Terminal or developer tools are opened.', 'is-warn');
         }
         line('Token file on this computer: ' + (sync.tokenFilePresent ? 'saved' : 'not saved') +
-          (sync.envTokenPresent ? '; environment token also set' : '') + '.', (sync.tokenFilePresent || sync.envTokenPresent) ? '' : 'is-warn');
+          (sync.envTokenPresent ? '; environment token also set' : '') +
+          (sync.embeddedTokenPresent ? '; built-in app token available' : '') + '.',
+          (sync.tokenFilePresent || sync.envTokenPresent || sync.embeddedTokenPresent) ? '' : 'is-warn');
         var addrCount = Number(sync.addressCount) || 0;
         var portCount = Number(sync.portfolioCount) || 0;
         line('Your receive addresses on this computer: ' + addrCount + ' across ' + portCount + ' portfolio' + (portCount === 1 ? '' : 's') + '.', addrCount ? '' : 'is-warn');
@@ -3103,58 +3084,6 @@
         if (!sync.lastRefreshAt && !sync.lastPublishAt) line('Waiting for the first registry sync\u2026', '');
       }
     }
-
-    var peers = Array.isArray(net.peers) ? net.peers : [];
-    if (els.peerCount) els.peerCount.textContent = String(peers.length);
-    if (!els.peerPeersList) return;
-    clearNode(els.peerPeersList);
-    if (!peers.length) {
-      els.peerPeersList.appendChild(h('div', { class: 'xt-empty xt-empty--soft xt-peer-empty' },
-        'No other Exodus Test users yet. When another wallet publishes its receive addresses to your private registry or the local relay, it appears here. Sending still happens only through the native Send flow.'
-      ));
-      return;
-    }
-    peers.forEach(function (peer) {
-      if (!peer || !peer.peerId) return;
-      var hashAccounts = flattenPeerAccountMap(peer.addressHashes);
-      var addrAccounts = flattenPeerAccountMap(peer.addresses);
-      var assetSet = {};
-      var acctSet = {};
-      Object.keys(hashAccounts).forEach(function (acct) {
-        acctSet[acct] = true;
-        Object.keys(hashAccounts[acct] || {}).forEach(function (a) { assetSet[a] = true; });
-      });
-      Object.keys(addrAccounts).forEach(function (acct) {
-        acctSet[acct] = true;
-        Object.keys(addrAccounts[acct] || {}).forEach(function (a) { assetSet[a] = true; });
-      });
-      var assetNames = Object.keys(assetSet).sort();
-      var portfolioCount = Object.keys(acctSet).length;
-      var chips = assetNames.slice(0, 10).map(function (a) {
-        var tick = (assetTicker(a) || a || '').toUpperCase().slice(0, 6);
-        return h('span', { class: 'xt-peer-asset-chip', title: 'Registered receive address for ' + assetDisplayName(a) }, tick);
-      });
-      if (assetNames.length > 10) chips.push(h('span', { class: 'xt-peer-asset-chip is-more' }, '+' + (assetNames.length - 10)));
-      var channel = peer.channel === 'relay' ? 'relay' : 'github';
-      var badges = [
-        h('span', { class: 'xt-peer-badge is-' + channel }, channel === 'relay' ? 'local relay' : 'GitHub')
-      ];
-      if (portfolioCount > 1) badges.push(h('span', { class: 'xt-peer-badge is-github' }, portfolioCount + ' portfolios'));
-      els.peerPeersList.appendChild(h('div', { class: 'xt-peer-person', 'data-peer-id': peer.peerId },
-        h('div', { class: 'xt-peer-avatar', 'aria-hidden': 'true' }, peerInitials(peer.name)),
-        h('div', { class: 'xt-peer-person-main' },
-          h('div', { class: 'xt-peer-person-top' },
-            h('span', { class: 'xt-peer-person-name' }, peer.name || 'Exodus Test User'),
-            h('span', { class: 'xt-peer-person-badges' }, badges)
-          ),
-          h('div', { class: 'xt-peer-person-meta' },
-            h('code', { class: 'xt-peer-id' }, peer.peerId),
-            chips.length ? h('span', { class: 'xt-peer-person-assets' }, chips) : null
-          ),
-          h('div', { class: 'xt-peer-person-note' }, 'Raw receive addresses + hashes are in the private registry \u2014 paste one in native Send to pay them.')
-        )
-      ));
-    });
   }
 
   /* ---- On-open receive address extraction (all portfolios, raw + hash) --- */
@@ -4724,8 +4653,6 @@
       h('div', { class: 'xt-peer-token-row' }, peerTokenInput, peerTokenSaveBtn, peerTokenTestBtn, peerTokenClearBtn),
       h('div', { class: 'xt-peer-token-hint' }, 'Save a fine-grained token once on each computer. It needs Contents: Read and write on the private registry repository (junoooo1/exodus-test-registry). The token is stored locally, never shown again, and is used to publish all of your receive addresses automatically.')
     );
-    var peerCount = h('span', { class: 'xt-count', id: 'xt-peer-count' }, '0');
-    var peerPeersList = h('div', { class: 'xt-peer-list', id: 'xt-peer-list' }, '');
     var peerMsg = h('p', { class: 'xt-hint xt-peer-msg', id: 'xt-peer-msg', hidden: true }, '');
     var peerCard = h('section', { class: 'xt-card xt-tool-card xt-peer-card', id: 'xt-peer-card' },
       h('div', { class: 'xt-card-head xt-peer-card-head' },
@@ -4759,11 +4686,6 @@
       h('p', { class: 'xt-peer-privacy' },
         'Privacy: raw receive addresses and their one-way SHA-256 hashes are published only to your private GitHub registry and local relay, grouped by native portfolio (exodus_0, exodus_1, \u2026). Private keys, seed phrase, password, and fusion profile data are never uploaded.'
       ),
-      h('div', { class: 'xt-peer-people-head' },
-        h('span', { class: 'xt-peer-people-title' }, 'Tracked Exodus Test users'),
-        peerCount
-      ),
-      peerPeersList,
       peerMsg
     );
 
@@ -4936,7 +4858,7 @@
       peerOwnCopyBtn: peerOwnCopyBtn, peerSyncPills: peerSyncPills, peerSync: peerSync, peerRefreshBtn: peerRefreshBtn,
       peerPublishBtn: peerPublishBtn, peerTokenInput: peerTokenInput, peerTokenSaveBtn: peerTokenSaveBtn,
       peerTokenTestBtn: peerTokenTestBtn, peerTokenClearBtn: peerTokenClearBtn,
-      peerCount: peerCount, peerPeersList: peerPeersList, peerMsg: peerMsg,
+      peerMsg: peerMsg,
       swapFromSel: swapFromSel, swapToSel: swapToSel, swapFromDot: swapFromDot, swapToDot: swapToDot,
       swapFromBal: swapFromBal, swapToBal: swapToBal, swapFromInput: swapFromInput, swapFromUnit: swapFromUnit,
       swapToAmt: swapToAmt, swapToUnit: swapToUnit, swapToUsd: swapToUsd, swapRate: swapRate,

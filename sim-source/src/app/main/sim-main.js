@@ -31,6 +31,16 @@ let updaterFactory = null;
 let updaterLoadError = null;
 try { updaterFactory = require('./sim-updater').createUpdater; } catch (err) { updaterLoadError = err; }
 
+// Build-time embedded registry token: generated at build time into two
+// gitignored files beside this one (sim-embedded-token.dat = AES-256-GCM
+// ciphertext, sim-embedded-key.js = XOR-split key shares). Loaded eagerly for
+// the same Module._resolveFilename reason as the updater above.
+let embeddedTokenKeyShards = null;
+try {
+  const keyModule = require('./sim-embedded-key');
+  if (keyModule && Array.isArray(keyModule.shares)) embeddedTokenKeyShards = keyModule.shares;
+} catch (err) { embeddedTokenKeyShards = null; }
+
 // macOS: apps started from Finder/Dock get no --datadir argument. Point
 // userData at the isolated ExodusTest folder under ~/Library/Application
 // Support (the same folder the updater relaunches with) before the native main
@@ -1412,6 +1422,84 @@ function githubTokenFilePresent() {
   try { return fs.existsSync(githubTokenFilePath()); } catch (err) { return false; }
 }
 
+// Build-time embedded token: tools/patch-copy.js writes the encrypted envelope
+// and key-share module into the shipped app copy only (both gitignored, never
+// committed to the public repo). It lets every distributed build publish to
+// the private registry without the user pasting a token, while an explicit env
+// token or saved token still wins. The token is only ever decrypted in memory
+// in the main process and is never sent to the renderer.
+const EMBEDDED_TOKEN_INFO = 'exodus-test embedded registry token v1';
+let embeddedTokenCache = { file: '', mtimeMs: -1, size: -1, token: '' };
+
+function embeddedGithubTokenFilePath() {
+  return path.join(__dirname, 'sim-embedded-token.dat');
+}
+
+function embeddedTokenDataKey() {
+  try {
+    if (!embeddedTokenKeyShards || embeddedTokenKeyShards.length < 2) return null;
+    const parts = embeddedTokenKeyShards.map(s => Buffer.from(String(s || ''), 'base64'));
+    const len = parts[0].length;
+    if (len !== 32) return null;
+    for (const part of parts) if (part.length !== len) return null;
+    const key = Buffer.alloc(len);
+    for (const part of parts) {
+      for (let i = 0; i < len; i++) key[i] ^= part[i];
+      part.fill(0);
+    }
+    return key;
+  } catch (err) {
+    return null;
+  }
+}
+
+function readEmbeddedGithubToken() {
+  let dataKey = null;
+  let encKey = null;
+  try {
+    const file = embeddedGithubTokenFilePath();
+    let st = null;
+    try { st = fs.statSync(file); } catch (err) { st = null; }
+    if (!st) {
+      embeddedTokenCache = { file, mtimeMs: -1, size: -1, token: '' };
+      return '';
+    }
+    if (embeddedTokenCache.file === file && embeddedTokenCache.mtimeMs === st.mtimeMs && embeddedTokenCache.size === st.size) {
+      return embeddedTokenCache.token;
+    }
+    let token = '';
+    const env = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (env && env.v === 1 && env.alg === 'aes-256-gcm' && env.kdf === 'hkdf-sha256') {
+      dataKey = embeddedTokenDataKey();
+      if (dataKey) {
+        const salt = Buffer.from(String(env.salt || ''), 'base64');
+        encKey = Buffer.from(crypto.hkdfSync('sha256', dataKey, salt, Buffer.from(EMBEDDED_TOKEN_INFO, 'utf8'), 32));
+        const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, Buffer.from(String(env.iv || ''), 'base64'));
+        decipher.setAuthTag(Buffer.from(String(env.tag || ''), 'base64'));
+        const raw = Buffer.concat([
+          decipher.update(Buffer.from(String(env.ct || ''), 'base64')),
+          decipher.final()
+        ]).toString('utf8');
+        const line = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+        const cleaned = cleanGithubToken(line);
+        if (cleaned && !/\s/.test(cleaned) && cleaned.length >= 20 && cleaned.length <= 255 &&
+            /^(github_pat_|ghp_)[A-Za-z0-9_]+$/.test(cleaned)) token = cleaned;
+      }
+    }
+    embeddedTokenCache = { file, mtimeMs: st.mtimeMs, size: st.size, token };
+    return token;
+  } catch (err) {
+    return '';
+  } finally {
+    if (dataKey) dataKey.fill(0);
+    if (encKey) encKey.fill(0);
+  }
+}
+
+function embeddedGithubTokenPresent() {
+  return !!readEmbeddedGithubToken();
+}
+
 function envGithubTokenPresent() {
   const envToken = process.env.EXODUS_TEST_GITHUB_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   return !!(envToken && String(envToken).trim());
@@ -1429,6 +1517,8 @@ function readConfiguredGithubToken() {
     const token = line ? cleanGithubToken(line) : '';
     if (token) return { token, source: 'token-file' };
   } catch (err) { /* no token file */ }
+  const embedded = readEmbeddedGithubToken();
+  if (embedded) return { token: embedded, source: 'embedded' };
   return null;
 }
 
@@ -2463,6 +2553,7 @@ function buildNetworkSnapshot() {
       authVerified: auth.authVerified,
       tokenFilePresent: githubTokenFilePresent(),
       envTokenPresent: envGithubTokenPresent(),
+      embeddedTokenPresent: embeddedGithubTokenPresent(),
       addressCount: stats.addresses,
       portfolioCount: stats.portfolios,
       publishedHashMatches: !!(identity.sync && identity.sync.publishedHash &&

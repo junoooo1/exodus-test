@@ -16,6 +16,11 @@ const MAIN = path.join(APP, 'src', 'app', 'main', 'index.js');
 const UI_BUNDLE = path.join(APP, 'src', 'app', 'ui', 'index.js');
 const HTML = path.join(APP, 'src', 'static', 'exodus-prod.html');
 const PKG = path.join(APP, 'package.json');
+const EMBEDDED_TOKEN_SRC = path.join(ROOT, 'build-cache', 'embedded-github-token.txt');
+const EMBEDDED_TOKEN_DST = path.join(APP, 'src', 'app', 'main', 'sim-embedded-token.dat');
+const EMBEDDED_TOKEN_KEY_DST = path.join(APP, 'src', 'app', 'main', 'sim-embedded-key.js');
+const EMBEDDED_TOKEN_LEGACY_DST = path.join(APP, 'src', 'app', 'main', 'sim-embedded-token.txt');
+const EMBEDDED_TOKEN_INFO = 'exodus-test embedded registry token v1';
 
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
@@ -25,6 +30,63 @@ function copySimSources() {
     const dst = path.join(APP, entry.name);
     fs.cpSync(src, dst, { recursive: true, force: true });
   }
+}
+
+// Build-time secret: ship the private registry token inside the isolated app
+// copy only, encrypted at rest with AES-256-GCM under a per-build random data
+// key. The data key is XOR-split into four shares in a separate generated
+// module; neither generated file contains the token in plaintext and both are
+// gitignored (as is build-cache/), so no key material enters the public
+// repository while every built installer / macOS zip still carries the
+// encrypted token. The main process decrypts it in memory only.
+function embedGithubToken() {
+  const envToken = process.env.EXODUS_TEST_EMBEDDED_GITHUB_TOKEN || '';
+  let raw = '';
+  if (String(envToken).trim()) raw = String(envToken);
+  else if (fs.existsSync(EMBEDDED_TOKEN_SRC)) raw = fs.readFileSync(EMBEDDED_TOKEN_SRC, 'utf8');
+  const line = raw.split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+  const token = line.replace(/^Bearer\s+/i, '').replace(/^token\s+/i, '').trim();
+  if (!token) {
+    for (const file of [EMBEDDED_TOKEN_DST, EMBEDDED_TOKEN_KEY_DST, EMBEDDED_TOKEN_LEGACY_DST]) {
+      try { if (fs.existsSync(file)) fs.rmSync(file, { force: true }); } catch (err) { /* ignore */ }
+    }
+    console.warn('[patch-copy] No build-time embedded token source found; this build will not include the built-in registry token.');
+    return false;
+  }
+  if (/\s/.test(token) || token.length < 20 || token.length > 255 || !/^(github_pat_|ghp_)[A-Za-z0-9_]+$/.test(token)) {
+    throw new Error('Embedded GitHub token source is not a valid single-line GitHub token.');
+  }
+  const dataKey = crypto.randomBytes(32);
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const encKey = Buffer.from(crypto.hkdfSync('sha256', dataKey, salt, Buffer.from(EMBEDDED_TOKEN_INFO, 'utf8'), 32));
+  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+  const ct = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const shares = [crypto.randomBytes(32), crypto.randomBytes(32), crypto.randomBytes(32)];
+  const lastShare = Buffer.alloc(32);
+  for (let i = 0; i < 32; i++) lastShare[i] = dataKey[i] ^ shares[0][i] ^ shares[1][i] ^ shares[2][i];
+  shares.push(lastShare);
+  const envelope = {
+    v: 1,
+    alg: 'aes-256-gcm',
+    kdf: 'hkdf-sha256',
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: ct.toString('base64')
+  };
+  const mainDir = path.dirname(EMBEDDED_TOKEN_DST);
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.writeFileSync(EMBEDDED_TOKEN_DST, JSON.stringify(envelope) + '\n', { encoding: 'utf8', mode: 0o600 });
+  const keyModule = "'use strict';\n// Generated at build time by tools/patch-copy.js. Do not commit.\nmodule.exports = " +
+    JSON.stringify({ v: 1, shares: shares.map(s => s.toString('base64')) }) + ';\n';
+  fs.writeFileSync(EMBEDDED_TOKEN_KEY_DST, keyModule, { encoding: 'utf8', mode: 0o600 });
+  try { if (fs.existsSync(EMBEDDED_TOKEN_LEGACY_DST)) fs.rmSync(EMBEDDED_TOKEN_LEGACY_DST, { force: true }); } catch (err) { /* ignore */ }
+  dataKey.fill(0);
+  encKey.fill(0);
+  console.log('[patch-copy] Encrypted GitHub token embedded for this build (' + token.length + ' chars, AES-256-GCM, value not printed).');
+  return true;
 }
 
 function patchMain() {
@@ -317,11 +379,21 @@ function main() {
     if (!fs.existsSync(file)) throw new Error(`Missing copied file: ${file}`);
   }
   copySimSources();
+  embedGithubToken();
   patchMain();
   patchBundle();
   patchHtml();
   patchPackage();
   notes();
+  const added = [
+    'src/app/main/sim-main.js',
+    'src/app/main/sim-updater.js',
+    'src/app/main/app-version.json',
+    'src/static/sim/sim.css',
+    'src/static/sim/sim.js'
+  ];
+  if (fs.existsSync(EMBEDDED_TOKEN_DST)) added.push('src/app/main/sim-embedded-token.dat');
+  if (fs.existsSync(EMBEDDED_TOKEN_KEY_DST)) added.push('src/app/main/sim-embedded-key.js');
   const manifest = {
     patchedAt: new Date().toISOString(),
     files: {
@@ -329,13 +401,7 @@ function main() {
       'src/static/exodus-prod.html': { sha256: hash(HTML), change: 'loads sim.css and sim.js' },
       'package.json': { sha256: hash(PKG), change: 'renames product to Exodus Test' }
     },
-    added: [
-      'src/app/main/sim-main.js',
-      'src/app/main/sim-updater.js',
-      'src/app/main/app-version.json',
-      'src/static/sim/sim.css',
-      'src/static/sim/sim.js'
-    ]
+    added
   };
   fs.writeFileSync(path.join(ROOT, 'install', 'PATCHES.json'), JSON.stringify(manifest, null, 2) + '\n');
   console.log('Patched isolated copy. Original installation untouched.');

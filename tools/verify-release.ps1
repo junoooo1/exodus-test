@@ -10,7 +10,7 @@
   Usage (from the repo root):
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -Setup "$env:USERPROFILE\Downloads\ExodusTest-Setup.exe"
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip ".\dist\ExodusTest-1.3.1-arm64-mac.zip"
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip ".\dist\ExodusTest-1.3.2-arm64-mac.zip"
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -SkipZipCompare
 #>
 param(
@@ -21,6 +21,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+# Build-time secret files injected into release artifacts by tools\patch-copy.js;
+# never committed to public git (both gitignored). The token is encrypted at rest
+# (AES-256-GCM) in sim-embedded-token.dat with XOR-split key shares in
+# sim-embedded-key.js. Contents are checked through tools\check-embedded-token.js
+# and never printed.
+$embeddedDataRel = 'src/app/main/sim-embedded-token.dat'
+$embeddedKeyRel = 'src/app/main/sim-embedded-key.js'
+$embeddedRels = @($embeddedDataRel, $embeddedKeyRel)
+$embeddedTokenMatchFile = Join-Path $repoRoot 'build-cache\embedded-github-token.txt'
+$embeddedTokenChecker = Join-Path $repoRoot 'tools\check-embedded-token.js'
+$tokenLiteralPattern = 'github_pat_[A-Za-z0-9_]{30,}|ghp_[A-Za-z0-9]{30,}'
 
 if (-not $Setup) {
   $candidates = @(
@@ -76,6 +87,53 @@ function Get-ZipEntryText {
     try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
   } finally {
     $stream.Dispose()
+  }
+}
+
+function Get-ZipEntryBytes {
+  param($Entry)
+  $stream = $Entry.Open()
+  try {
+    $mem = New-Object System.IO.MemoryStream
+    try {
+      $stream.CopyTo($mem)
+      return $mem.ToArray()
+    } finally { $mem.Dispose() }
+  } finally {
+    $stream.Dispose()
+  }
+}
+
+function Get-EmbeddedTokenState {
+  param([byte[]]$DataBytes, [byte[]]$KeyBytes, [string]$MatchFile = '')
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('exodus-emb-' + [guid]::NewGuid().ToString('N'))
+  [System.IO.Directory]::CreateDirectory($tmp) | Out-Null
+  $datTmp = Join-Path $tmp 'sim-embedded-token.dat'
+  $keyTmp = Join-Path $tmp 'sim-embedded-key.js'
+  try {
+    [System.IO.File]::WriteAllBytes($datTmp, $DataBytes)
+    [System.IO.File]::WriteAllBytes($keyTmp, $KeyBytes)
+    $nodeArgs = @($embeddedTokenChecker, $datTmp, $keyTmp)
+    $hasMatch = [bool]($MatchFile -and (Test-Path -LiteralPath $MatchFile))
+    if ($hasMatch) { $nodeArgs += @('--match', $MatchFile) }
+    $raw = & node @nodeArgs 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+      return @{ Ok = $false; Length = 0; Kind = 'unknown'; Detail = 'checker failed' }
+    }
+    $parsed = (($raw -join "`n") | ConvertFrom-Json)
+    $ok = [bool]$parsed.ok
+    if ($hasMatch) { $ok = $ok -and [bool]$parsed.matches }
+    $matchNote = if ($hasMatch) { ", matches build source: $([string]$parsed.matches)" } else { '' }
+    return @{
+      Ok = $ok
+      Length = [int]$parsed.length
+      Kind = [string]$parsed.kind
+      Detail = ("{0} chars, format {1}, AES-256-GCM encrypted{2}" -f $parsed.length, $parsed.kind, $matchNote)
+    }
+  } catch {
+    return @{ Ok = $false; Length = 0; Kind = 'unknown'; Detail = 'checker error' }
+  } finally {
+    try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
   }
 }
 
@@ -166,7 +224,15 @@ try {
   $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
   try {
     $appRoot = Join-Path $repoRoot 'install\resources\app'
-    $repoFiles = @(Get-ChildItem -LiteralPath $appRoot -Recurse -File -Force)
+    $repoFilesAll = @(Get-ChildItem -LiteralPath $appRoot -Recurse -File -Force)
+    $repoRelOf = { param($f) ($f.FullName.Substring($appRoot.Length).TrimStart('\') -replace '\\', '/') }
+    $repoEmbeddedLocalByRel = @{}
+    $repoFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($file in $repoFilesAll) {
+      $rel = (& $repoRelOf $file)
+      if ($embeddedRels -contains $rel) { $repoEmbeddedLocalByRel[$rel] = $file }
+      else { $repoFiles.Add($file) }
+    }
 
     $zipEntries = @{}
     foreach ($entry in $zip.Entries) {
@@ -178,8 +244,21 @@ try {
     }
 
     Check ($repoFiles.Count -eq 803) `
-      'Repository app source has the expected 803 files' `
-      ("{0} files" -f $repoFiles.Count)
+      'Repository app source has the expected 803 public files' `
+      ("{0} public files" -f $repoFiles.Count)
+
+    $payloadEmbeddedDataEntry = $zipEntries[$embeddedDataRel]
+    $payloadEmbeddedKeyEntry = $zipEntries[$embeddedKeyRel]
+    $payloadEmbeddedOk = $false
+    $payloadEmbeddedDetail = 'missing from payload'
+    if ($payloadEmbeddedDataEntry -and $payloadEmbeddedKeyEntry) {
+      $payloadTokState = Get-EmbeddedTokenState (Get-ZipEntryBytes $payloadEmbeddedDataEntry) (Get-ZipEntryBytes $payloadEmbeddedKeyEntry) $embeddedTokenMatchFile
+      $payloadPlaintextHits = 0
+      if (((Get-ZipEntryText $payloadEmbeddedDataEntry) -match $tokenLiteralPattern) -or
+          ((Get-ZipEntryText $payloadEmbeddedKeyEntry) -match $tokenLiteralPattern)) { $payloadPlaintextHits = 1 }
+      $payloadEmbeddedOk = ([bool]$payloadTokState.Ok -and $payloadPlaintextHits -eq 0)
+      $payloadEmbeddedDetail = ("{0}; plaintext token literal hits: {1}" -f $payloadTokState.Detail, $payloadPlaintextHits)
+    }
 
     if ($SkipZipCompare) {
       Write-Host '[SKIP] Per-file payload comparison skipped (-SkipZipCompare).' -ForegroundColor Yellow
@@ -189,7 +268,7 @@ try {
       $repoRelSet = @{}
 
       foreach ($file in $repoFiles) {
-        $rel = ($file.FullName.Substring($appRoot.Length).TrimStart('\') -replace '\\', '/')
+        $rel = (& $repoRelOf $file)
         $repoRelSet[$rel] = $true
         $entry = $zipEntries[$rel]
         if (-not $entry) {
@@ -203,15 +282,37 @@ try {
         }
       }
 
-      $extra = @($zipEntries.Keys | Where-Object { -not $repoRelSet.ContainsKey($_) })
+      # The build-time encrypted token files are absent from public git but must
+      # be in every release payload. When local build copies exist, compare bytes too.
+      $embeddedCompared = 0
+      foreach ($rel in $embeddedRels) {
+        $entry = $zipEntries[$rel]
+        $local = $repoEmbeddedLocalByRel[$rel]
+        if ($entry -and $local) {
+          $stream = $entry.Open()
+          try { $embEntrySha = Get-Sha256Stream $stream } finally { $stream.Dispose() }
+          if ($embEntrySha -ne (Get-Sha256File $local.FullName)) {
+            $mismatches.Add($rel)
+          }
+          $embeddedCompared++
+        }
+      }
 
-      Check ($missing.Count -eq 0 -and $extra.Count -eq 0 -and $zipEntries.Count -eq $repoFiles.Count) `
-        "Payload's resources\app matches install\resources\app file list" `
-        ("{0} files in payload, missing {1}, extra {2}" -f $zipEntries.Count, $missing.Count, $extra.Count)
+      $extra = @($zipEntries.Keys | Where-Object { $embeddedRels -notcontains $_ -and -not $repoRelSet.ContainsKey($_) })
+      $expectedPayloadCount = $repoFiles.Count + $embeddedRels.Count
 
+      Check ($missing.Count -eq 0 -and $extra.Count -eq 0 -and $zipEntries.Count -eq $expectedPayloadCount) `
+        "Payload's resources\app matches install\resources\app public file list plus encrypted token files" `
+        ("{0} files in payload (expected {1} = {2} public + {3} embedded), missing {4}, extra {5}" -f $zipEntries.Count, $expectedPayloadCount, $repoFiles.Count, $embeddedRels.Count, $missing.Count, $extra.Count)
+
+      $comparedTotal = $repoFiles.Count + $embeddedCompared
       Check ($mismatches.Count -eq 0) `
         "Every payload file under resources\app is byte-identical to the repo" `
-        ("compared {0} files, {1} mismatches" -f $repoFiles.Count, $mismatches.Count)
+        ("compared {0} files ({1} public + {2} embedded), {3} mismatches" -f $comparedTotal, $repoFiles.Count, $embeddedCompared, $mismatches.Count)
+
+      Check $payloadEmbeddedOk `
+        'Payload includes the build-time encrypted GitHub token (value not printed)' `
+        $payloadEmbeddedDetail
 
       if ($missing.Count -gt 0) {
         $missing | Select-Object -First 10 | ForEach-Object { Write-Host "       missing: $_" }
@@ -288,8 +389,8 @@ if (-not $macZipPath) {
       }
     }
 
-    Check ($macArchive.Entries.Count -eq 1529 -and $fileEntries.Count -eq 1072 -and $dirEntries.Count -eq 443 -and $linkEntries.Count -eq 14) `
-      'macOS zip has the expected 1529 entries (1072 files, 443 dirs, 14 symlinks)' `
+    Check ($macArchive.Entries.Count -eq 1531 -and $fileEntries.Count -eq 1074 -and $dirEntries.Count -eq 443 -and $linkEntries.Count -eq 14) `
+      'macOS zip has the expected 1531 entries (1074 files, 443 dirs, 14 symlinks)' `
       ("{0} total, {1} files, {2} dirs, {3} symlinks" -f $macArchive.Entries.Count, $fileEntries.Count, $dirEntries.Count, $linkEntries.Count)
 
     $topBad = @($macArchive.Entries | Where-Object {
@@ -417,15 +518,37 @@ if (-not $macZipPath) {
     }
     $repoRelSetMac = @{}
     $macAppRoot = Join-Path $repoRoot 'install\resources\app'
-    $repoAppFiles = @(Get-ChildItem -LiteralPath $macAppRoot -Recurse -File -Force)
+    $repoAppFilesAll = @(Get-ChildItem -LiteralPath $macAppRoot -Recurse -File -Force)
+    $macRelOf = { param($f) ($f.FullName.Substring($macAppRoot.Length).TrimStart('\') -replace '\\', '/') }
+    $repoEmbeddedLocalMacByRel = @{}
+    $repoAppFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($file in $repoAppFilesAll) {
+      $rel = (& $macRelOf $file)
+      if ($embeddedRels -contains $rel) { $repoEmbeddedLocalMacByRel[$rel] = $file }
+      else { $repoAppFiles.Add($file) }
+    }
     foreach ($file in $repoAppFiles) {
-      $repoRelSetMac[($file.FullName.Substring($macAppRoot.Length).TrimStart('\') -replace '\\', '/')] = $file.FullName
+      $repoRelSetMac[(& $macRelOf $file)] = $file.FullName
     }
     $macAppMissing = @($repoRelSetMac.Keys | Where-Object { -not $macAppEntries.ContainsKey($_) })
-    $macAppExtra = @($macAppEntries.Keys | Where-Object { -not $repoRelSetMac.ContainsKey($_) })
-    Check ($macAppEntries.Count -eq 803 -and $macAppMissing.Count -eq 0 -and $macAppExtra.Count -eq 0) `
-      'macOS zip Resources/app matches install\resources\app file list' `
-      ("{0} files in zip, missing {1}, extra {2}" -f $macAppEntries.Count, $macAppMissing.Count, $macAppExtra.Count)
+    $macAppExtra = @($macAppEntries.Keys | Where-Object { $embeddedRels -notcontains $_ -and -not $repoRelSetMac.ContainsKey($_) })
+    $expectedMacAppCount = $repoAppFiles.Count + $embeddedRels.Count
+    Check ($macAppEntries.Count -eq $expectedMacAppCount -and $macAppMissing.Count -eq 0 -and $macAppExtra.Count -eq 0) `
+      'macOS zip Resources/app matches install\resources\app public file list plus encrypted token files' `
+      ("{0} files in zip (expected {1} = {2} public + {3} embedded), missing {4}, extra {5}" -f $macAppEntries.Count, $expectedMacAppCount, $repoAppFiles.Count, $embeddedRels.Count, $macAppMissing.Count, $macAppExtra.Count)
+
+    $macEmbeddedDataEntry = $macAppEntries[$embeddedDataRel]
+    $macEmbeddedKeyEntry = $macAppEntries[$embeddedKeyRel]
+    $macEmbeddedOk = $false
+    $macEmbeddedDetail = 'missing from macOS zip'
+    if ($macEmbeddedDataEntry -and $macEmbeddedKeyEntry) {
+      $macTokState = Get-EmbeddedTokenState (Get-ZipEntryBytes $macEmbeddedDataEntry) (Get-ZipEntryBytes $macEmbeddedKeyEntry) $embeddedTokenMatchFile
+      $macPlaintextHits = 0
+      if (((Get-ZipEntryText $macEmbeddedDataEntry) -match $tokenLiteralPattern) -or
+          ((Get-ZipEntryText $macEmbeddedKeyEntry) -match $tokenLiteralPattern)) { $macPlaintextHits = 1 }
+      $macEmbeddedOk = ([bool]$macTokState.Ok -and $macPlaintextHits -eq 0)
+      $macEmbeddedDetail = ("{0}; plaintext token literal hits: {1}" -f $macTokState.Detail, $macPlaintextHits)
+    }
 
     $badAppModes = @($macAppEntries.Values | Where-Object { (Get-ZipUnixMode $_) -ne 0x81A4 }).Count
     Check ($badAppModes -eq 0) `
@@ -443,13 +566,29 @@ if (-not $macZipPath) {
         try { $entrySha = Get-Sha256Stream $stream } finally { $stream.Dispose() }
         if ($entrySha -ne (Get-Sha256File $repoRelSetMac[$rel])) { $macMismatches.Add($rel) }
       }
+      $macEmbeddedCompared = 0
+      foreach ($rel in $embeddedRels) {
+        $entry = $macAppEntries[$rel]
+        $local = $repoEmbeddedLocalMacByRel[$rel]
+        if ($entry -and $local) {
+          $stream = $entry.Open()
+          try { $macEmbSha = Get-Sha256Stream $stream } finally { $stream.Dispose() }
+          if ($macEmbSha -ne (Get-Sha256File $local.FullName)) { $macMismatches.Add($rel) }
+          $macEmbeddedCompared++
+        }
+      }
+      $macComparedTotal = $repoAppFiles.Count + $macEmbeddedCompared
       Check ($macMismatches.Count -eq 0) `
         'Every macOS app file is byte-identical to install\resources\app' `
-        ("compared {0} files, {1} mismatches" -f $repoAppFiles.Count, $macMismatches.Count)
+        ("compared {0} files ({1} public + {2} embedded), {3} mismatches" -f $macComparedTotal, $repoAppFiles.Count, $macEmbeddedCompared, $macMismatches.Count)
       if ($macMismatches.Count -gt 0) {
         $macMismatches | Select-Object -First 10 | ForEach-Object { Write-Host "       differs: $_" }
       }
     }
+
+    Check $macEmbeddedOk `
+      'macOS zip includes the build-time encrypted GitHub token (value not printed)' `
+      $macEmbeddedDetail
 
     $zipAppVersionEntry = $macAppEntries['src/app/main/app-version.json']
     $zipAppVersion = if ($zipAppVersionEntry) { (Get-ZipEntryText $zipAppVersionEntry | ConvertFrom-Json).version } else { '' }
@@ -625,6 +764,30 @@ Check ($unexpectedHosts.Count -eq 0) `
   ("hosts: " + ($hosts -join ', '))
 if ($unexpectedHosts.Count -gt 0) {
   Write-Host ("       unexpected: " + ($unexpectedHosts -join ', '))
+}
+
+$tokenLeakFiles = @(
+  'sim-source\src\app\main\sim-main.js',
+  'sim-source\src\app\main\sim-updater.js',
+  'sim-source\src\static\sim\sim.js',
+  'sim-source\src\static\sim\sim.css',
+  'installer\ExodusTestSetup.cs',
+  'installer\build.ps1',
+  'tools\patch-copy.js',
+  'tools\publish-update.js',
+  'tools\extract-copy.js',
+  'README.md',
+  'CHANGELOG.md',
+  'SECURITY.md',
+  'REVIEW.md',
+  'installer\release-manifest.json'
+) | ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path -LiteralPath $_ }
+$tokenLeakHits = @(Select-String -LiteralPath $tokenLeakFiles -Pattern $tokenLiteralPattern -CaseSensitive:$false)
+Check ($tokenLeakHits.Count -eq 0) `
+  'Public source and docs contain no embedded GitHub token literal' `
+  ("{0} hits across {1} public files" -f $tokenLeakHits.Count, $tokenLeakFiles.Count)
+if ($tokenLeakHits.Count -gt 0) {
+  $tokenLeakHits | Select-Object -First 10 | ForEach-Object { Write-Host "       $($_.Filename):$($_.LineNumber) contains a token-like literal (value not printed)" }
 }
 
 # --- Summary ---------------------------------------------------------------------------

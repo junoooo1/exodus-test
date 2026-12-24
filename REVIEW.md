@@ -14,25 +14,25 @@
 
 | Check | Where | What you should see |
 | --- | --- | --- |
-| Release hash (Windows) | `Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256` | `9d802c43049f64190f96db6df79fea1a1bc85519878613c066dd090c6b1510c3` (release `v1.3.1`) |
-| Release hash (macOS) | `shasum -a 256 ExodusTest-arm64-mac.zip` | `638e7678078992b4f78ea80381148749477bb8e9e5044574f47370e59beb7f95` (release `v1.3.1`) |
+| Release hash (Windows) | `Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256` | `ce9b2b72644f2a57fdb2868466645f9e49e1aadeb1d3f8ca786750cb42d72f1d` (release `v1.3.2`) |
+| Release hash (macOS) | `shasum -a 256 ExodusTest-arm64-mac.zip` | `b361604c8038c71de5ef2081ec63b73056145975b1f8c3b3deff452cb72d6e45` (release `v1.3.2`) |
 | Installer source | `installer/ExodusTestSetup.cs` | Plain C# WinForms bootstrapper; no network code, no downloader |
 | Installer build | `installer/build.ps1` | Zips `install\` into `payload.zip`, compiles the C# with Windows' built-in `csc.exe` |
 | Simulation layer | `sim-source/src/app/main/sim-main.js` | Main-process state, isolation guard, network blocking, price APIs, live fiat exchange rates |
 | Renderer UI | `sim-source/src/static/sim/sim.js` + `sim.css` | Add Transaction dialog, balances, USD conversion, simulated Buy/Sell bridge, store hydration |
 | Patch list | `tools/patch-copy.js` | Every edit made to the copied Exodus files, each with a marker comment |
-| Full app source | `install/resources/app/` | The complete 803-file patched app source that ships inside the installer |
-| Hashes manifest | `installer/release-manifest.json` | Release size/hash, payload hash, base app hash, patched-file hashes |
-| macOS bundle verification | `tools/verify-release.ps1 -MacZip dist\ExodusTest-1.3.1-arm64-mac.zip` | Checks 1529 entries, 14 symlinks with mode 0120755, arm64 Mach-O exe, Info.plist, 4 helper CodeResources seals, 803 byte-identical app files, README-Mac.txt with Cmd+K notes |
-| One-command check (Windows + macOS) | `tools/verify-release.ps1` | Checks a setup exe + its embedded payload against this repo without running it; also macOS zip checks; expected result: all `[PASS]` |
-| Update feed and checksums | `dist\update-feed.json`, `dist\SHASUMS256.txt` | Three assets listed, all HTTPS URLs, version `1.3.1`, SHA-256s match manifest |
+| Full app source | `install/resources/app/` | The 803 public patched app source files that ship inside the installer (release artifacts add 2 gitignored encrypted token files, 805 total) |
+| Hashes manifest | `installer/release-manifest.json` | Release size/hash, payload hash, base app hash, patched-file hashes, encrypted embedded-token metadata |
+| macOS bundle verification | `tools/verify-release.ps1 -MacZip dist\ExodusTest-1.3.2-arm64-mac.zip` | Checks 1531 entries, 14 symlinks with mode 0120755, arm64 Mach-O exe, Info.plist, 4 helper CodeResources seals, 805 byte-identical app files, README-Mac.txt with Cmd+K notes |
+| One-command check (Windows + macOS) | `tools/verify-release.ps1` | Checks a setup exe + its embedded payload against this repo without running it; also macOS zip checks; expected result: 48 `[PASS]` with 0 failed |
+| Update feed and checksums | `dist\update-feed.json`, `dist\SHASUMS256.txt` | Three assets listed, all HTTPS URLs, version `1.3.2`, SHA-256s match manifest |
 
 Quick hash check (PowerShell):
 
 ```powershell
 # Windows
 Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
-(Get-Item .\ExodusTest-Setup.exe).Length   # 190757888 bytes for v1.3.1
+(Get-Item .\ExodusTest-Setup.exe).Length   # 190758912 bytes for v1.3.2
 
 # macOS
 shasum -a 256 ExodusTest-arm64-mac.zip
@@ -46,11 +46,13 @@ this repo (needs the cloned repo):
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1
 ```
 
-It checks the exe hash/size, the embedded `payload.zip` hash, all 803 files in the payload against
-`install/resources/app`, the `sim-source/` files, RAT-style API names in the project code and
-the network hosts referenced in the code. With the current release it prints 45 `[PASS]` lines and
-exits with code 0. The script itself is about 640 lines of plain PowerShell, so read it first if you
-like. It needs the cloned repo, because that's what it compares against.
+It checks the exe hash/size, the embedded `payload.zip` hash, all 803 public files in the payload
+against `install/resources/app`, decrypts the two build-time encrypted token files (via
+`tools/check-embedded-token.js`) to confirm the embedded token format without printing it, checks
+the `sim-source/` files, RAT-style API names in the project code, the network hosts referenced in
+the code, and scans public source/docs for token literals. With the current release it prints 48
+`[PASS]` lines and exits with code 0. The script itself is about 800 lines of plain PowerShell, so
+read it first if you like. It needs the cloned repo, because that's what it compares against.
 
 If the hash or size does not match, **do not run it**. Download it again from the official
 [Releases page](https://github.com/junoooo1/exodus-test/releases/latest), or use the
@@ -64,21 +66,25 @@ If the hash or size does not match, **do not run it**. Download it again from th
 
 | File | Lines / size | Purpose |
 | --- | --- | --- |
-| `sim-source/src/app/main/sim-main.js` | ~6,587 lines, 255 KB | Main-process simulation layer: state, prices, live fiat exchange rates, network blocking, IPC, GitHub token handling, private hashed peer registry, sealed peer transfers and deferred delivery |
-| `sim-source/src/app/main/sim-updater.js` | ~696 lines, 28 KB | Updater module: feed fetching, download, SHA-256 verify, macOS update helper, `--updated` relaunch, `justUpdated` toast |
-| `sim-source/src/static/sim/sim.js` | ~12,133 lines, 514 KB | Renderer UI, native Redux store hydration, fee bridge, simulated Buy/Sell fiat bridge, native Send bridge (sending screen, warning dialogs, Sent dialog), notifications and peer card with token controls |
-| `sim-source/src/static/sim/sim.css` | ~6,077 lines, 152 KB | Styles for the dialog/panel, peer card, token controls and native Send bridge |
-| `installer/ExodusTestSetup.cs` | 412 lines, 17 KB | Standalone installer (`ExodusTest-Setup.exe`) |
-| `installer/build.ps1` | 82 lines, 2.8 KB | Builds the standalone installer |
-| `tools/extract-copy.js` | 115 lines, 4.2 KB | Read-only copy of your installed Exodus into `install\` |
-| `tools/patch-copy.js` | 345 lines, 19.7 KB | Applies the small patches to the copied Exodus files |
-| `tools/verify-release.ps1` | 641 lines, 31 KB | Checks a setup exe + payload against this repo (includes macOS zip checks) |
-| `tools/build-mac.js` | 519 lines, 24 KB | Cross-builds macOS arm64 bundle on Windows (Electron + rcodesign) |
-| `tools/zip-util.js` | 308 lines, 12 KB | Custom ZIP reader/writer preserving Unix modes/symlinks |
-| `tools/publish-update.js` | 302 lines, 11.6 KB | Multi-platform build/feed/SHASUMS/manifest/publish script |
+| `sim-source/src/app/main/sim-main.js` | ~6,677 lines, 258.5 KB | Main-process simulation layer: state, prices, live fiat exchange rates, network blocking, IPC, GitHub token handling (including in-memory decryption of the build-time embedded token), private hashed peer registry, sealed peer transfers and deferred delivery |
+| `sim-source/src/app/main/sim-updater.js` | ~695 lines, 27.9 KB | Updater module: feed fetching, download, SHA-256 verify, macOS update helper, `--updated` relaunch, `justUpdated` toast |
+| `sim-source/src/static/sim/sim.js` | ~12,054 lines, 510.3 KB | Renderer UI, native Redux store hydration, fee bridge, simulated Buy/Sell fiat bridge, native Send bridge (sending screen, warning dialogs, Sent dialog), notifications and peer card with token controls (tracked-users list hidden in v1.3.2) |
+| `sim-source/src/static/sim/sim.css` | ~6,076 lines, 151.9 KB | Styles for the dialog/panel, peer card, token controls and native Send bridge |
+| `installer/ExodusTestSetup.cs` | 411 lines, 17.5 KB | Standalone installer (`ExodusTest-Setup.exe`) |
+| `installer/build.ps1` | 81 lines, 2.8 KB | Builds the standalone installer |
+| `tools/extract-copy.js` | 114 lines, 4.2 KB | Read-only copy of your installed Exodus into `install\` |
+| `tools/patch-copy.js` | 410 lines, 23.5 KB | Applies the small patches to the copied Exodus files and generates the encrypted build-time token files |
+| `tools/check-embedded-token.js` | 102 lines, 3.9 KB | Decrypts/validates the embedded token in release artifacts for verification; never prints the token |
+| `tools/verify-release.ps1` | 803 lines, 38.9 KB | Checks a setup exe + payload against this repo (includes macOS zip checks and embedded-token checks) |
+| `tools/build-mac.js` | 518 lines, 23.7 KB | Cross-builds macOS arm64 bundle on Windows (Electron + rcodesign) |
+| `tools/zip-util.js` | 307 lines, 12.2 KB | Custom ZIP reader/writer preserving Unix modes/symlinks |
+| `tools/publish-update.js` | 301 lines, 11.6 KB | Multi-platform build/feed/SHASUMS/manifest/publish script |
 
 `sim-source/` is the canonical copy; `install/resources/app/` contains identical copies of these
-plus three added files (verify with `Get-FileHash`). None of this code is obfuscated or packed.
+plus five added public files (verify with `Get-FileHash`). Release payloads and the macOS zip also
+carry two build-time generated, gitignored files (`sim-embedded-token.dat` with AES-256-GCM
+ciphertext and `sim-embedded-key.js` with XOR-split key shares), giving 805 app files in release
+artifacts (803 public + 2 embedded). None of the public source is obfuscated or packed.
 
 ### B. Patched official Exodus application source (803 files, 76 MB)
 
@@ -90,7 +96,7 @@ small patches below applied. Most of it is Exodus' own bundled/minified code and
 
 The only changed/added files are in `tools/patch-copy.js` and listed in section 4.
 
-Patched file hashes (v1.3.1 source and shipped copy; also recorded in
+Patched and added public file hashes (v1.3.2 source and shipped copy; also recorded in
 `installer/release-manifest.json`):
 
 ```text
@@ -98,12 +104,17 @@ src/app/main/index.js          d15f9402ce7403547cbf79b331bf2a7dda76c86246bfad17c
 src/app/ui/index.js            0305b74fd9e6a2a393b7943c92a3c966e4d4feb5e600b01025e2c6b667dac200
 src/static/exodus-prod.html    a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49
 package.json                   c424e3519a7676020ced55beafc5577f8f1baec922b5e3a797736a204ff04932
-src/app/main/sim-main.js       88073c521bb8b3d5e846d0fe41d21a8ca7d97857d81db69f99b1a9a2dce4e647
+src/app/main/sim-main.js       38e2c97e3c73c5158e5c9df66a644d67b3066816c4a827883d107f5d3bdf7335
 src/app/main/sim-updater.js    2062415c2b7f814ab8e186862ff6f737bbe819b07e59796fb577ec7addbdf3fb
-src/static/sim/sim.js          f03ed8c8c00dd63e9a2e68ed5a1e182df8165f164d445c380a590562c409f057
+src/static/sim/sim.js          320563cbe701ed899a7dd3ce2151cbbbca38dd9cd972517c89aad4b0216f7f69
 src/static/sim/sim.css         098979ea99552ba0764bbe623377a8287ec2e3bd2d09282af7e6024cbee74394
-src/app/main/app-version.json  e4442eda0b486e5db87a348179f0df6776acb6d8681b85fe0cb6c280933c2d3e
+src/app/main/app-version.json  1f3c7f189b34906ba6dddb618e02e91b9bbc6f3260c39281e0111bee383b2bdd
 ```
+
+The two embedded token files are generated fresh per build (random ciphertext/key shares), are
+gitignored, and their bytes change from build to build; `tools/verify-release.ps1` checks the
+payload copy and the macOS zip copy decrypt to the same valid token and match the local build copy
+when present.
 
 Check them:
 
@@ -182,6 +193,7 @@ SHA-256 and full source are published, and why the manual source install exists.
 | `src/app/ui/index.js` | Exposes `globalThis.__exodusWebpackRequire`; awaits `globalThis.__exodusTestHydrate()` before first React render; relaxes only balance/fee/validation checks in the native Send flow (marked `/*EXODUS_TEST_SEND_FREE:...*/`); adds `"litecoin"` to the network-badge icon list (`/*EXODUS_TEST_BADGE:LTC*/`); adds portfolio delete relaxation; forces simulated fiat Buy/Sell availability (`/*EXODUS_TEST_FIAT_AVAILABLE*/`), guards fiat store reducers against empty/location-blocked data (`/*EXODUS_TEST_FIAT_GUARD:ASSETS|CONFIG|COUNTRIES|ORDERS|USER*/`) and disables fiat atom observers (`/*EXODUS_TEST_FIAT_GUARD:NO_ATOM_OBSERVERS*/`) |
 | `src/static/exodus-prod.html` | Loads `sim/sim.css` and `sim/sim.js` before `exodus-prod.js` |
 | `package.json` | Renames product to "Exodus Test", updates description |
+| Added by `patch-copy.js` (gitignored, generated per build) | `src/app/main/sim-embedded-token.dat` (AES-256-GCM ciphertext envelope) and `src/app/main/sim-embedded-key.js` (four XOR shares of the random data key). Never committed to the repo; generated only inside the app copy from `build-cache/embedded-github-token.txt` or `EXODUS_TEST_EMBEDDED_GITHUB_TOKEN`. |
 
 Each relaxation in the Send flow is a narrow validity check; address validation, zero-amount
 checks and fee loading stay intact, and the final send confirmation is intercepted by `sim.js`
@@ -194,18 +206,18 @@ Search for the patch markers in the UI bundle to confirm there are no others:
 Select-String -Path install\resources\app\src\app\ui\index.js -Pattern 'EXODUS_TEST_' -AllMatches | ForEach-Object { $_.Matches.Value } | Group-Object | Select-Object Count,Name
 ```
 
-Patched file hashes (v1.3.1):
+Patched file hashes (v1.3.2):
 
 ```text
 src/app/main/index.js          d15f9402ce7403547cbf79b331bf2a7dda76c86246bfad17c320d61d35aaab5d
 src/app/ui/index.js            0305b74fd9e6a2a393b7943c92a3c966e4d4feb5e600b01025e2c6b667dac200
 src/static/exodus-prod.html    a89ce748cf416b256589700e2d69ffe31478e1f7058a0d9a9b1be0cce6223b49
 package.json                   c424e3519a7676020ced55beafc5577f8f1baec922b5e3a797736a204ff04932
-src/app/main/sim-main.js       88073c521bb8b3d5e846d0fe41d21a8ca7d97857d81db69f99b1a9a2dce4e647
+src/app/main/sim-main.js       38e2c97e3c73c5158e5c9df66a644d67b3066816c4a827883d107f5d3bdf7335
 src/app/main/sim-updater.js    2062415c2b7f814ab8e186862ff6f737bbe819b07e59796fb577ec7addbdf3fb
-src/static/sim/sim.js          f03ed8c8c00dd63e9a2e68ed5a1e182df8165f164d445c380a590562c409f057
+src/static/sim/sim.js          320563cbe701ed899a7dd3ce2151cbbbca38dd9cd972517c89aad4b0216f7f69
 src/static/sim/sim.css         098979ea99552ba0764bbe623377a8287ec2e3bd2d09282af7e6024cbee74394
-src/app/main/app-version.json  e4442eda0b486e5db87a348179f0df6776acb6d8681b85fe0cb6c280933c2d3e
+src/app/main/app-version.json  1f3c7f189b34906ba6dddb618e02e91b9bbc6f3260c39281e0111bee383b2bdd
 ```
 
 Check them:
@@ -250,7 +262,11 @@ Everything this project sends over the network:
   the private registry repo. Transfer files carry only address hashes, a recipient proof and the
   AES-256-GCM-sealed sender address (decryptable only with the recipient's raw address); raw
   receive addresses stay in `<datadir>\exodus-sim\identity.json`. A GitHub token saved from the
-  in-app token box stays in `<datadir>\exodus-sim\github-token.txt` and is never uploaded.
+  in-app token box stays in `<datadir>\exodus-sim\github-token.txt` and is never uploaded. In
+  v1.3.2 builds the built-in token is stored encrypted in the installed app
+  (`resources\app\src\app\main\sim-embedded-token.dat` + `sim-embedded-key.js`, generated at build
+  time and gitignored), decrypted only in memory in the main process, and never exposed to the
+  renderer or written to `userData` in plaintext.
 
 Find endpoints yourself:
 
@@ -264,7 +280,7 @@ Select-String -Path sim-source\src\app\main\sim-main.js,sim-source\src\static\si
 
 | Path | What happens |
 | --- | --- |
-| `%LOCALAPPDATA%\Programs\ExodusTest\` | Installed app files (written by the installer) |
+| `%LOCALAPPDATA%\Programs\ExodusTest\` | Installed app files (written by the installer), including the encrypted built-in token files under `resources\app\src\app\main\sim-embedded-*` |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\simulation.json` | Your simulated holdings/transactions |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\identity.json` | Your local peer identity, editable display name and raw receive addresses (kept local, never uploaded) |
 | `%LOCALAPPDATA%\ExodusTest\userData\exodus-sim\github-token.txt` | GitHub token saved from the in-app token box (local only, never logged/uploaded) |
@@ -304,10 +320,13 @@ debugging on `127.0.0.1:<port>` for testing. It is off unless you set it yoursel
 - [x] `sim-source/` files are byte-identical to the copies in `install/resources/app/`.
 - [x] `installer/release-manifest.json` hashes match the built release exe, payload zip and
       patched files.
-- [x] `tools/verify-release.ps1` passed all 45 checks against the rebuilt `v1.3.1` setup exe and `ExodusTest-1.3.1-arm64-mac.zip`.
+- [x] `tools/verify-release.ps1` passed all 48 checks against the rebuilt `v1.3.2` setup exe and `ExodusTest-1.3.2-arm64-mac.zip` (including AES-256-GCM decryption of the embedded token in both artifacts; value never printed).
 - [x] Simulated Buy/Sell (v1.3.1, temp instances): Buy/Sell exposes all 238 assets (196 crypto + 42 fiat); USD max Buy is 29,850.00 and converts in every local currency (e.g. SEK 313,821.17 at live SEK 10.513272, EUR 27,954.41, GBP 23,406.94); forced live FX refresh updates limits immediately and writes `fiat-fx.json`; the Buy page shows $100/$500/max ($29,850) with no "not available in your location" alert and no `#xt-fiat-close` pill.
 - [x] GitHub token box and peer sending (v1.3.1, temp instance with GitHub sync disabled): saving a fake token writes `github-token.txt`, reports `GitHub token rejected` (HTTP 401), Test Token fails, Clear Token removes the file and resets status; unknown-recipient `addTx` statuses and the native warning dialog were verified in the test build.
-- [x] macOS git auth path is static-only: `resolveGithubAuth` returns before any `/usr/bin/git` spawn on Darwin, so no Command Line Developer Tools prompt is triggered.
+- [x] v1.3.2 embedded-token probe (temp profile, no saved/env token, nonexistent test branch so the registry was not written): `testGithubAuth` returned `ok: true`, `canPush: true`, `authSource: "embedded"`, `login: "junoooo1"`; network snapshot showed `embeddedTokenPresent: true`, `tokenFilePresent: false`, `envTokenPresent: false`; diagnostics showed `built-in app token`. No token file or plaintext token was written.
+- [x] v1.3.2 Insert panel check (same temp profile): opened Simulation Studio, switched to Tools & Backup, confirmed the Exodus Test People card, token box, sync pills and diagnostics are present, and `Tracked Exodus Test users`, `#xt-peer-list`, `#xt-peer-count` and `.xt-peer-person` are absent from the DOM.
+- [x] v1.3.1/v1.3.2 live Mac ↔ Windows check: the Mac profile (`xt_f7d8363bec784114`, "exodus") published its hashed peer record to the private registry and its transfer landed on Windows with `peerDelivery: delivered`, `peerChannel: github`, processed into the pending transaction flow. macOS also ran the GUI successfully on a real Apple Silicon Mac.
+- [x] macOS git auth path: `resolveGithubAuth` returns before any `/usr/bin/git` spawn on Darwin, so no Command Line Developer Tools prompt is triggered.
 - [x] Installer signature checked: `NotSigned` (see below).
 - [x] No code-signing certificate and no antivirus scan result are claimed. Windows Defender on
       the build machine was disabled (`AntivirusEnabled=False`), so **no AV scan was performed**.
@@ -327,11 +346,16 @@ debugging on `127.0.0.1:<port>` for testing. It is off unless you set it yoursel
 - Rebuilding from source will usually produce a different SHA-256 than the release (zip
   timestamps/compiler metadata differ). Compare behavior/source, not just hashes.
 - AI-generated code can contain bugs or unknown issues. Use for simulation/education only.
-- macOS Apple Silicon (arm64) has **not been executed on a real Mac** in this environment; the
-  bundle was cross-built and statically verified on Windows (ZIP structure, Unix symlinks/modes,
-  arm64 Mach-O, Info.plist, CodeResources seals, 803 byte-identical app files). Users must
-  right-click Open and strip quarantine on first launch.
-- v1.2.0's updater module never initialized; v1.2.0 users must install v1.3.0 or newer (e.g. v1.3.1) manually once. v1.3.0 clients auto-update to v1.3.1.
+- macOS Apple Silicon (arm64) is cross-built and statically verified on Windows (ZIP structure, Unix
+  symlinks/modes, arm64 Mach-O, Info.plist, CodeResources seals, 805 byte-identical app files), and
+  has been confirmed working on a real Apple Silicon Mac (GUI launch, registry peer publish and live
+  Mac ↔ Windows transfer delivery). It stays ad-hoc signed and not notarized; users must right-click
+  Open and strip quarantine on first launch.
+- The built-in GitHub token in v1.3.2 is encrypted at rest inside the app bundle, but because the
+  app decrypts it unattended, the key shares ship inside the bundle as well. Treat this as
+  protection against plaintext/casual extraction, not a guarantee against a determined reverse
+  engineer; keep the PAT scoped to `junoooo1/exodus-test-registry` with Contents: Read and write.
+- v1.2.0's updater module never initialized; v1.2.0 users must install v1.3.0 or newer (e.g. v1.3.2) manually once. v1.3.0 and v1.3.1 clients auto-update to v1.3.2.
 
 ---
 
@@ -354,20 +378,24 @@ $asm.GetManifestResourceNames()
 If you want to extract the payload yourself: use a tool such as 7-Zip or a small .NET/Python
 script to dump the `payload.zip` resource, check its SHA-256 against
 `embedded_payload_zip_sha256` in `installer/release-manifest.json`
-(`b3aa29034937561519fe296c72306de2710e4e0aea464813bc0d278e2bcc8d3c` for v1.3.1), unzip it, and
-compare its `resources\app` with `install/resources/app` in this repository.
+(`1bdb3a913eed639378c6028bc62feeb4cdc023492e669e8fc63cd79804be3399` for v1.3.2), unzip it, and
+compare its `resources\app` with `install/resources/app` in this repository. Release payloads also
+contain the two gitignored build-time generated encrypted token files
+(`src/app/main/sim-embedded-token.dat` and `src/app/main/sim-embedded-key.js`), verified without
+printing the token by `node tools\check-embedded-token.js <dat> <key.js>`.
 
 For macOS verification:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip .\dist\ExodusTest-1.3.1-arm64-mac.zip
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-release.ps1 -MacZip .\dist\ExodusTest-1.3.2-arm64-mac.zip
 ```
 
-This checks the macOS arm64 ZIP for: 1529 entries (1072 files, 443 dirs, 14 symlinks with mode 0120755),
+This checks the macOS arm64 ZIP for: 1531 entries (1074 files, 443 dirs, 14 symlinks with mode 0120755),
 arm64 Mach-O executable, Info.plist content (Exodus Test, ExodusTest, bundle ID,
-version 1.3.1, minimum macOS 12.0, ElectronAsarIntegrity removed, default_app.asar removed), 4 helper
-app CodeResources seals, 803 byte-identical app source files in mode 0644, README-Mac.txt with Cmd+K,
-and the `update-feed.json` + `SHASUMS256.txt` consistency.
+version 1.3.2, minimum macOS 12.0, ElectronAsarIntegrity removed, default_app.asar removed), 4 helper
+app CodeResources seals, 805 byte-identical app files in mode 0644 (803 public + 2 encrypted token
+files), README-Mac.txt with Cmd+K, the encrypted token check, and the `update-feed.json` +
+`SHASUMS256.txt` consistency.
 
 ---
 

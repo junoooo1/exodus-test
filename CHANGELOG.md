@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.2 - 2026-12-24
+
+### Added
+- **Built-in private registry token, encrypted at build time:** every distributed Windows and macOS build includes the fine-grained GitHub token for `junoooo1/exodus-test-registry` as an AES-256-GCM ciphertext (`sim-embedded-token.dat`) whose per-build random data key is XOR-split into shares (`sim-embedded-key.js`). Both generated files are gitignored and never committed to the public repo; the main process decrypts the token in memory only and never exposes it to the renderer. Publishing and Windows ↔ Mac peer sending now work without pasting a token on each machine; `EXODUS_TEST_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` and the saved in-app token still take precedence.
+- **Token diagnostics:** the Exodus Test People card reports the built-in app token as an auth source (`built-in app token`) and adds `built-in app token available` to its token diagnostics line.
+
+### Changed
+- **Tracked Exodus Test users list hidden:** the Exodus Test People card in the Insert panel no longer renders the "Tracked Exodus Test users" heading, count pill or peer list. Your own display name, peer ID, receive-address picker, token controls, sync pills, Refresh Now and Publish Now remain, and peer publishing, matching and delivery continue to work unchanged.
+
+### Fixed
+- **macOS ↔ Windows delivery confirmed live:** the macOS arm64 build published its peer record to the private registry and its transfer was delivered and processed by Windows (verified end to end on a real Apple Silicon Mac and PC).
+
+### Notes
+- **Updater/feed compatibility kept:** v1.3.0 and v1.3.1 clients on Windows and macOS auto-update to v1.3.2 with data, settings and `--datadir` preserved. Staking is still pending.
+- **Security caveat:** because distributed builds must decrypt the token unattended, the key shares ship inside the app bundle. Encryption keeps the token out of plaintext, casual inspection and the public repo, but a determined reverse engineer with the app package could still recover it. Keep the token limited to `junoooo1/exodus-test-registry` with Contents: Read and write, and rotate it if it is ever abused. Simulation only.
+
 ## v1.3.1 - 2026-12-24
 
 ### Added
