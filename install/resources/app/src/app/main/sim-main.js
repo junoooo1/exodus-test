@@ -234,7 +234,7 @@ function normalizeWalletAccountName(value) {
 }
 
 function emptyAccountLedger() {
-  return { holdings: {}, staking: {}, stakingEvents: [] };
+  return { holdings: {}, staking: {}, unstaking: {}, stakingEvents: [] };
 }
 
 function ensureAccountState(state, walletAccount) {
@@ -248,6 +248,7 @@ function ensureAccountState(state, walletAccount) {
   }
   if (!acctState.holdings || typeof acctState.holdings !== 'object' || Array.isArray(acctState.holdings)) acctState.holdings = {};
   if (!acctState.staking || typeof acctState.staking !== 'object' || Array.isArray(acctState.staking)) acctState.staking = {};
+  if (!acctState.unstaking || typeof acctState.unstaking !== 'object' || Array.isArray(acctState.unstaking)) acctState.unstaking = {};
   if (!Array.isArray(acctState.stakingEvents)) acctState.stakingEvents = [];
   return acctState;
 }
@@ -305,19 +306,21 @@ function normalizeStakingMap(raw, nowMs) {
     if (count >= 2000) break;
     const key = normalizeAssetName(name);
     if (!key || !pos || typeof pos !== 'object') continue;
-    const staked = Number(pos.staked);
-    if (!Number.isFinite(staked) || staked <= 0) continue;
-    const apyRaw = Number(pos.apy);
-    const apy = Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? apyRaw : 0;
+    const stakedRaw = Number(pos.staked);
+    const staked = Number.isFinite(stakedRaw) && stakedRaw > 0 ? roundAmount(stakedRaw) : 0;
     const rewardsRaw = Number(pos.rewards);
     const rewards = Number.isFinite(rewardsRaw) && rewardsRaw > 0 ? roundAmount(rewardsRaw) : 0;
+    // Keep fully-unstaked entries while claimable rewards are still pending.
+    if (!(staked > 0) && !(rewards > 0)) continue;
+    const apyRaw = Number(pos.apy);
+    const apy = Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? apyRaw : 0;
     let sinceMs = new Date(pos.since).getTime();
     if (!Number.isFinite(sinceMs)) sinceMs = nowMs;
     let lastMs = new Date(pos.lastAccrual).getTime();
     if (!Number.isFinite(lastMs)) lastMs = nowMs;
     if (lastMs > nowMs) lastMs = nowMs;
     staking[key] = {
-      staked: roundAmount(staked),
+      staked,
       rewards,
       apy: roundAmount(apy),
       since: new Date(sinceMs).toISOString(),
@@ -328,6 +331,45 @@ function normalizeStakingMap(raw, nowMs) {
   return staking;
 }
 
+// Pending unbonding positions (simulated): per-asset list of
+// { id, amount, apy, since, availableAt, auto }. `auto` positions are credited
+// back to the spendable holding automatically once matured (claimUnstaked:
+// "automatic"); manual positions become withdrawable and wait for a claim.
+function normalizeUnstakingMap(raw, nowMs) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let assetCount = 0;
+  for (const [name, list] of Object.entries(raw)) {
+    if (assetCount >= 2000) break;
+    const key = normalizeAssetName(name);
+    if (!key || !Array.isArray(list)) continue;
+    const positions = [];
+    for (const p of list) {
+      if (positions.length >= 500) break;
+      if (!p || typeof p !== 'object') continue;
+      const amount = roundAmount(p.amount);
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1e15) continue;
+      const availableMs = new Date(p.availableAt).getTime();
+      if (!Number.isFinite(availableMs)) continue;
+      const sinceMs = new Date(p.since).getTime();
+      const apyRaw = Number(p.apy);
+      positions.push({
+        id: typeof p.id === 'string' && p.id ? p.id.slice(0, 80) : 'up_' + randHex(10),
+        amount,
+        apy: Number.isFinite(apyRaw) && apyRaw >= 0 && apyRaw <= 1000 ? roundAmount(apyRaw) : 0,
+        since: new Date(Number.isFinite(sinceMs) ? Math.min(sinceMs, nowMs) : nowMs).toISOString(),
+        availableAt: new Date(availableMs).toISOString(),
+        auto: p.auto === true
+      });
+    }
+    if (positions.length) {
+      out[key] = positions;
+      assetCount++;
+    }
+  }
+  return out;
+}
+
 function normalizeStakingEventsList(raw, forcedAccount) {
   const stakingEvents = [];
   if (!Array.isArray(raw)) return stakingEvents;
@@ -335,7 +377,7 @@ function normalizeStakingEventsList(raw, forcedAccount) {
     if (stakingEvents.length >= 5000) break;
     if (!ev || typeof ev !== 'object') continue;
     const assetName = normalizeAssetName(ev.assetName);
-    const kind = ev.kind === 'stake' || ev.kind === 'unstake' || ev.kind === 'reward' ? ev.kind : '';
+    const kind = ev.kind === 'stake' || ev.kind === 'unstake' || ev.kind === 'reward' || ev.kind === 'withdraw' ? ev.kind : '';
     const amount = Number(ev.amount);
     if (!assetName || !kind || !Number.isFinite(amount) || amount <= 0 || amount > 1e15) continue;
     const out = {
@@ -369,6 +411,7 @@ function defaultState() {
     walletCreatedAt: nowIso,
     holdings: {},
     staking: {},
+    unstaking: {},
     stakingEvents: [],
     transactions: [],
     scheduledBuys: []
@@ -410,6 +453,7 @@ function normalizeState(parsed) {
       extraAccounts[acct] = {
         holdings: normalizeHoldingsMap(src.holdings),
         staking: normalizeStakingMap(src.staking, nowMs),
+        unstaking: normalizeUnstakingMap(src.unstaking, nowMs),
         stakingEvents: normalizeStakingEventsList(src.stakingEvents, acct)
       };
     }
@@ -418,6 +462,8 @@ function normalizeState(parsed) {
   // Staking positions (simulated): { staked, rewards, apy, since, lastAccrual }.
   // Missing/invalid blocks are simply dropped so older backups keep loading.
   const staking = normalizeStakingMap(parsed.staking, nowMs);
+  // Pending unbonding positions (simulated); older backups load with none.
+  const unstaking = normalizeUnstakingMap(parsed.unstaking, nowMs);
   // Staking activity log (simulated): one entry per stake/unstake/reward
   // event. Kept separately from state.transactions so the Studio transactions
   // list only shows transfers, buys, swaps and reward claims; these drive the
@@ -616,6 +662,7 @@ function normalizeState(parsed) {
     walletCreatedAt,
     holdings,
     staking,
+    unstaking,
     stakingEvents,
     transactions,
     scheduledBuys
@@ -4332,6 +4379,100 @@ function accrueStaking(ledger, nowMs) {
   return changed;
 }
 
+/* ---- Pending unbonding (simulated) -------------------------------------- */
+
+function unstakingListOf(ledger, assetName) {
+  if (!ledger) return [];
+  if (!ledger.unstaking || typeof ledger.unstaking !== 'object' || Array.isArray(ledger.unstaking)) ledger.unstaking = {};
+  if (!Array.isArray(ledger.unstaking[assetName])) ledger.unstaking[assetName] = [];
+  return ledger.unstaking[assetName];
+}
+
+// Credit matured automatic unbonding positions (claimUnstaked: "automatic").
+// Manual positions stay in the list and become withdrawable once availableAt
+// passes; the caller computes that status from the timestamp.
+function releaseMaturedUnstakes(ledger, nowMs) {
+  const result = { changed: false, released: [] };
+  if (!ledger || !ledger.unstaking || typeof ledger.unstaking !== 'object' || Array.isArray(ledger.unstaking)) return result;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  for (const assetName of Object.keys(ledger.unstaking)) {
+    const list = ledger.unstaking[assetName];
+    if (!Array.isArray(list) || !list.length) {
+      delete ledger.unstaking[assetName];
+      result.changed = true;
+      continue;
+    }
+    const keep = [];
+    for (const p of list) {
+      if (!p || !(Number(p.amount) > 0)) {
+        result.changed = true;
+        continue;
+      }
+      const at = new Date(p.availableAt).getTime();
+      if (p.auto === true && Number.isFinite(at) && at <= now) {
+        ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + Number(p.amount));
+        result.released.push({ assetName, amount: Number(p.amount) });
+        result.changed = true;
+      } else {
+        keep.push(p);
+      }
+    }
+    if (keep.length) ledger.unstaking[assetName] = keep;
+    else delete ledger.unstaking[assetName];
+  }
+  return result;
+}
+
+let unstakeTimer = null;
+
+function releaseDueUnstakes() {
+  let state;
+  try { state = readState(); } catch (err) { return false; }
+  const nowMs = Date.now();
+  let changed = false;
+  for (const { ledger } of allStateLedgers(state)) {
+    if (releaseMaturedUnstakes(ledger, nowMs).changed) changed = true;
+  }
+  if (changed) {
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+  }
+  return changed;
+}
+
+function scheduleUnstakingTimer() {
+  if (unstakeTimer) {
+    clearTimeout(unstakeTimer);
+    unstakeTimer = null;
+  }
+  let state;
+  try { state = readState(); } catch (err) { return; }
+  const nowMs = Date.now();
+  let earliest = Infinity;
+  for (const { ledger } of allStateLedgers(state)) {
+    const map = ledger.unstaking || {};
+    for (const list of Object.values(map)) {
+      if (!Array.isArray(list)) continue;
+      for (const p of list) {
+        if (!p || p.auto !== true) continue;
+        const at = new Date(p.availableAt).getTime();
+        if (Number.isFinite(at) && at < earliest) earliest = at;
+      }
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(30, earliest - nowMs + 40);
+  unstakeTimer = setTimeout(() => {
+    unstakeTimer = null;
+    try {
+      releaseDueUnstakes();
+    } catch (err) {
+      console.error('[Exodus Test] unstaking release failed:', errMsg(err));
+    }
+    scheduleUnstakingTimer();
+  }, Math.min(delay, 2147483640));
+}
+
 /* ---- Wallet age / fake history helpers ---------------------------------- */
 
 const ASSET_TICKER_FALLBACK = {
@@ -4892,18 +5033,19 @@ const actions = {
     const apyRaw = Number(input.apy);
     if (!Number.isFinite(apyRaw) || apyRaw <= 0 || apyRaw > 1000) return { ok: false, error: 'Staking is not available for this asset.' };
     const apy = roundAmount(apyRaw);
+    const nowMs = Date.now();
+    releaseMaturedUnstakes(ledger, nowMs);
+    accrueStaking(ledger, nowMs);
     const available = ledger.holdings[assetName] || 0;
     if (amount > available + 1e-9) return { ok: false, error: 'Insufficient balance to stake that amount.' };
-    const nowMs = Date.now();
-    accrueStaking(ledger, nowMs);
     ledger.holdings[assetName] = Math.max(0, roundAmount(available - amount));
     const existing = ledger.staking[assetName];
     const iso = new Date(nowMs).toISOString();
-    if (existing && existing.staked > 0) {
-      existing.staked = roundAmount(existing.staked + amount);
+    if (existing && (Number(existing.staked) > 0 || Number(existing.rewards) > 0)) {
+      existing.staked = roundAmount((Number(existing.staked) || 0) + amount);
       existing.apy = apy;
       if (!existing.since) existing.since = iso;
-      if (!existing.lastAccrual) existing.lastAccrual = iso;
+      existing.lastAccrual = iso;
       if (ledger.holdings[assetName] === 0) delete ledger.holdings[assetName];
     } else {
       ledger.staking[assetName] = { staked: amount, rewards: 0, apy, since: iso, lastAccrual: iso };
@@ -4935,9 +5077,10 @@ const actions = {
     const eventAcct = walletAccount !== 'exodus_0' ? { walletAccount } : {};
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select a staking position.' };
+    const nowMs = Date.now();
+    releaseMaturedUnstakes(ledger, nowMs);
     const pos = ledger.staking[assetName];
     if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
-    const nowMs = Date.now();
     accrueStaking(ledger, nowMs);
     const staked = Number(pos.staked);
     const rewards = roundAmount(Number(pos.rewards) || 0);
@@ -4949,19 +5092,57 @@ const actions = {
       amount = Math.min(staked, requested);
     }
     const remaining = roundAmount(staked - amount);
-    let credited = amount;
+    const unbondingRaw = Number(input.unbondingMs);
+    const unbondingMs = Number.isFinite(unbondingRaw) && unbondingRaw > 0 ? Math.round(unbondingRaw) : 0;
+    const autoRelease = input.autoRelease === true;
+    const eventApy = roundAmount(Number(pos.apy) || 0);
+    const eventIso = new Date(nowMs).toISOString();
+    let credited = 0;
     let claimed = 0;
-    if (remaining <= 0) {
-      // Full unstake: auto-claim any accrued rewards to the spendable balance.
+    let foldedRewards = 0;
+    let pendingAmount = 0;
+    let pendingAvailableAt = '';
+    if (unbondingMs > 0) {
+      pendingAmount = amount;
+      if (remaining <= 0) {
+        // Full unstake into unbonding. Auto-compounding assets (no claim
+        // button: Solana, Aptos) fold accrued rewards into the pending
+        // position; claimable-reward assets (Cosmos, Injective, Kava,
+        // Polygon) leave rewards claimable separately.
+        if (input.foldRewards === true && rewards > 0) {
+          foldedRewards = rewards;
+          pendingAmount = roundAmount(amount + rewards);
+        }
+        const keepRewards = roundAmount(Number(pos.rewards) - foldedRewards);
+        pos.staked = 0;
+        pos.rewards = keepRewards;
+        pos.lastAccrual = eventIso;
+        if (!(keepRewards > 0)) delete ledger.staking[assetName];
+      } else {
+        pos.staked = remaining;
+        pos.lastAccrual = eventIso;
+      }
+      pendingAvailableAt = new Date(nowMs + unbondingMs).toISOString();
+      unstakingListOf(ledger, assetName).push({
+        id: 'up_' + randHex(10),
+        amount: roundAmount(pendingAmount),
+        apy: eventApy,
+        since: eventIso,
+        availableAt: pendingAvailableAt,
+        auto: autoRelease
+      });
+    } else if (remaining <= 0) {
+      // Immediate unstake (Cardano, Tezos): credit principal and auto-claim
+      // any accrued rewards to the spendable balance.
       claimed = rewards;
       credited = roundAmount(amount + rewards);
       delete ledger.staking[assetName];
+      ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + credited);
     } else {
       pos.staked = remaining;
+      credited = amount;
+      ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + credited);
     }
-    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + credited);
-    const eventApy = roundAmount(Number(pos.apy) || 0);
-    const eventIso = new Date(nowMs).toISOString();
     if (!Array.isArray(ledger.stakingEvents)) ledger.stakingEvents = [];
     const unstakeEvent = {
       id: 'se_' + randHex(10),
@@ -4976,12 +5157,12 @@ const actions = {
     };
     if (claimed > 0) unstakeEvent.rewardsClaimed = roundAmount(claimed);
     ledger.stakingEvents.push(unstakeEvent);
-    if (claimed > 0) {
+    if (claimed > 0 || foldedRewards > 0) {
       ledger.stakingEvents.push({
         id: 'se_' + randHex(10),
         assetName,
         kind: 'reward',
-        amount: roundAmount(claimed),
+        amount: roundAmount(claimed > 0 ? claimed : foldedRewards),
         apy: eventApy,
         date: eventIso,
         txId: randomTxId(assetName),
@@ -4992,7 +5173,11 @@ const actions = {
     if (ledger.stakingEvents.length > 5000) ledger.stakingEvents = ledger.stakingEvents.slice(-5000);
     writeState(state);
     broadcast('sim:v2:state', { state });
-    return { ok: true, state, assetName, unstaked: amount, rewardsClaimed: claimed, credited };
+    if (unbondingMs > 0) scheduleUnstakingTimer();
+    return {
+      ok: true, state, assetName, unstaked: amount, rewardsClaimed: claimed, credited,
+      pending: pendingAmount, pendingAvailableAt, autoRelease: autoRelease && unbondingMs > 0
+    };
   },
 
   claimRewards(payload) {
@@ -5002,15 +5187,17 @@ const actions = {
     const ledger = ledgerFor(state, walletAccount);
     const assetName = normalizeAssetName(input.assetName);
     if (!assetName) return { ok: false, error: 'Select a staking position.' };
-    const pos = ledger.staking[assetName];
-    if (!pos || !(Number(pos.staked) > 0)) return { ok: false, error: 'No staked balance for this asset.' };
     const nowMs = Date.now();
+    releaseMaturedUnstakes(ledger, nowMs);
+    const pos = ledger.staking[assetName];
+    if (!pos) return { ok: false, error: 'No staking rewards to claim yet.' };
     accrueStaking(ledger, nowMs);
     const amount = roundAmount(Number(pos.rewards) || 0);
     if (!(amount > 0)) return { ok: false, error: 'No staking rewards to claim yet.' };
     const apy = roundAmount(Number(pos.apy) || 0);
     pos.rewards = 0;
     pos.lastAccrual = new Date(nowMs).toISOString();
+    if (!(Number(pos.staked) > 0)) delete ledger.staking[assetName];
     ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + amount);
     const tx = {
       id: 'tx_' + randHex(10),
@@ -5033,6 +5220,58 @@ const actions = {
     writeState(state);
     broadcast('sim:v2:state', { state });
     return { ok: true, state, transaction: tx, amount };
+  },
+
+  // Withdraw matured manually-claimed unstaked positions (Solana, Polygon,
+  // Aptos: claimUnstaked: "manual"). Credits the spendable holding in one go.
+  claimUnstaked(payload) {
+    const input = payload || {};
+    const state = readState();
+    const walletAccount = normalizeWalletAccountName(input.walletAccount);
+    const ledger = ledgerFor(state, walletAccount);
+    const eventAcct = walletAccount !== 'exodus_0' ? { walletAccount } : {};
+    const assetName = normalizeAssetName(input.assetName);
+    if (!assetName) return { ok: false, error: 'Select a staking position.' };
+    const nowMs = Date.now();
+    releaseMaturedUnstakes(ledger, nowMs);
+    const list = Array.isArray(ledger.unstaking && ledger.unstaking[assetName]) ? ledger.unstaking[assetName] : [];
+    const ready = [];
+    const keep = [];
+    for (const p of list) {
+      if (!p || !(Number(p.amount) > 0)) continue;
+      const at = new Date(p.availableAt).getTime();
+      if (Number.isFinite(at) && at <= nowMs) ready.push(p);
+      else keep.push(p);
+    }
+    if (!ready.length) return { ok: false, error: 'No unstaked balance is ready to withdraw yet.' };
+    let total = 0;
+    let apy = 0;
+    for (const p of ready) {
+      total += Number(p.amount);
+      if (!(apy > 0)) apy = Number(p.apy) || 0;
+    }
+    total = roundAmount(total);
+    if (keep.length) ledger.unstaking[assetName] = keep;
+    else if (ledger.unstaking) delete ledger.unstaking[assetName];
+    ledger.holdings[assetName] = roundAmount((ledger.holdings[assetName] || 0) + total);
+    const iso = new Date(nowMs).toISOString();
+    const ev = {
+      id: 'se_' + randHex(10),
+      assetName,
+      kind: 'withdraw',
+      amount: total,
+      apy: roundAmount(apy),
+      date: iso,
+      txId: randomTxId(assetName),
+      address: randomAddress(assetName),
+      ...eventAcct
+    };
+    if (!Array.isArray(ledger.stakingEvents)) ledger.stakingEvents = [];
+    ledger.stakingEvents.push(ev);
+    if (ledger.stakingEvents.length > 5000) ledger.stakingEvents = ledger.stakingEvents.slice(-5000);
+    writeState(state);
+    broadcast('sim:v2:state', { state });
+    return { ok: true, state, assetName, withdrawn: total, txId: ev.txId };
   },
 
   updateTx(payload) {
@@ -5169,10 +5408,12 @@ const actions = {
     if (!count && !clearStaking) return { ok: false, error: 'No balances to update.' };
     if (clearStaking) {
       ledger.staking = {};
+      ledger.unstaking = {};
       ledger.stakingEvents = [];
     }
     writeState(state);
     broadcast('sim:v2:state', { state });
+    if (clearStaking) scheduleUnstakingTimer();
     return { ok: true, state };
   },
 
@@ -5289,6 +5530,8 @@ const actions = {
     // Execute any imported scheduled buys that are already due, then arm the timer.
     try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
     scheduleScheduledBuysTimer();
+    try { releaseDueUnstakes(); } catch (err) { /* ignore */ }
+    scheduleUnstakingTimer();
     return { ok: true, state: normalized };
   },
 
@@ -5305,6 +5548,7 @@ const actions = {
     schedulePendingTimer();
     scheduleOwnTransferTimer();
     scheduleScheduledBuysTimer();
+    scheduleUnstakingTimer();
     return { ok: true, state };
   },
 
@@ -6546,6 +6790,10 @@ function init() {
   scheduleOwnTransferTimer();
   try { executeDueScheduledBuys(); } catch (err) { /* ignore */ }
   scheduleScheduledBuysTimer();
+  // Release any automatic unbonding positions that matured while closed,
+  // then keep the timer armed for future maturities.
+  try { releaseDueUnstakes(); } catch (err) { /* ignore */ }
+  scheduleUnstakingTimer();
 
   // Seed memory from disk caches before the first window asks for data.
   loadMarketCache();
@@ -6663,6 +6911,7 @@ app.on('will-quit', () => {
   if (pendingTimer) clearTimeout(pendingTimer);
   if (ownTransferTimer) clearTimeout(ownTransferTimer);
   if (scheduledBuyTimer) clearTimeout(scheduledBuyTimer);
+  if (unstakeTimer) clearTimeout(unstakeTimer);
   if (historySaveTimer) clearTimeout(historySaveTimer);
   if (relayTimer) clearInterval(relayTimer);
   if (relayDeliverTimer) clearTimeout(relayDeliverTimer);

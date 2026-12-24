@@ -12,6 +12,17 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 
 ---
 
+## What's new (v1.3.3)
+
+- **Native Staking now works with simulated balances:** the stock Exodus Staking UI (`/earnRewards` dashboard and asset pages) is used as-is — no overlay or custom staking pane. All eight staking cards are enabled — Aptos (APT) 6.80%, Cardano (ADA) 2.80%, Cosmos (ATOM) 15.58%, Injective (INJ) 11.84%, Kava (KAVA) 13.41%, Polygon (MATIC) 4.20%, Solana (SOL) 7.40% and Tezos (XTZ) 5.20% — and simulated rewards accrue continuously at the shown APY.
+- **Stake, claim, auto-restake, unstake and withdraw in the native UI:** every asset page shows simulated balances, staking state, rewards and all-time earnings, and runs the native Stake / Unstake / Claim Reward / Withdraw forms, validation messages, confirm dialogs and success dialogs. Solana and Aptos auto-compound (rewards fold into the position and into a full unstake); Cosmos, Injective and Kava expose the native `Automatically restake ... rewards` toggle; Cosmos, Injective, Kava and Polygon keep rewards claimable on the Claim Reward page. Nothing is signed or broadcast.
+- **Per-chain pending unbonding:** unbonding assets move unstaked amounts into native pending positions for their chain's period — Solana ~2 days, Polygon ~4 days, Aptos ~14 days, Cosmos/Injective/Kava ~21 days. Solana, Polygon and Aptos show the amount deactivating, then `READY TO CLAIM` in the native Withdraw tab once matured, and credit the spendable balance after the native Withdraw confirmation; Cosmos, Injective and Kava credit the spendable balance automatically when the unbonding period ends. Cardano and Tezos (no unbonding period) credit immediately.
+- **Native History staking rows:** History lists Staked, Unstaked, Unstaking Complete and Received Rewards entries for the simulated staking transactions, including small Polygon MATIC reward claims that the native History dust filter previously hid.
+- **Pending unstakes in backups and reloads:** Export Backup / Import Backup now include staking positions, pending unstaking entries and staking events (older v1.3.2-and-earlier backups without those fields still import cleanly), auto-restake toggles persist in the profile, and pending unstakes, staking positions and History survive a renderer reload.
+- **Incoming transfer toast says `Confirmed`:** incoming peer and own-address transfers still show the native `Receiving...` toast while pending, then confirm with a `Confirmed` toast instead of `Received from <address>`. The raw sender address stays in History and transaction details.
+- **Validation handled natively:** below-minimum, over-balance and nothing-to-claim/unstake states show the stock validation messages and dialogs without crashing.
+- **Updater/feed compatibility kept:** v1.3.0, v1.3.1 and v1.3.2 clients on Windows and macOS auto-update to v1.3.3 with portfolios, settings and `--datadir` preserved.
+
 ## What's new (v1.3.2)
 
 - **Built-in registry access in every distributed build (encrypted at rest):** each v1.3.2 Windows and macOS build carries the fine-grained GitHub token for `junoooo1/exodus-test-registry`, encrypted with AES-256-GCM under a per-build random key split into shares. Both generated files are gitignored and never committed to this public repo; the app decrypts the token only in memory in the main process, so publishing and Windows ↔ Mac peer sending work without pasting a token on each machine. A saved in-app token or `EXODUS_TEST_GITHUB_TOKEN` still takes precedence. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
@@ -44,7 +55,7 @@ A separate, sandboxed copy of the Exodus desktop wallet UI where everything is f
 - **Non-original portfolios can be deleted:** Portfolio Settings now lets you delete any portfolio except the original one, which remains protected.
 - **Send fake crypto to other Exodus Test users:** paste another profile's receive address into the native Send address field and confirm. Send stays the original address-only Exodus flow (no extra hint, label or peer screen): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds, then the original `Sent!` dialog. The recipient gets the fake coins about 2 seconds after the sender's transaction is sent, with the native `Receiving...` toast and the standard 60-second pending flow. Your own address shows the native-style own-address warning. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
 - **Private hashed peer registry:** each profile extracts its supported receive addresses on launch and publishes only one-way SHA-256 hashes to the shared local relay and (when enabled) the private GitHub registry `junoooo1/exodus-test-registry`. Raw receive addresses stay local, and registry/cache files never contain them.
-- **Incoming peer transfers show the sender's real address:** notifications, history and transaction details show the sender's actual raw address (e.g. `Received from <address>`), never their display name; personal notes stay plain.
+- **Incoming peer transfers show the sender's real address:** history and transaction details show the sender's actual raw address, never their display name; the top toast reads **Confirmed** instead of showing the address, and personal notes stay plain.
 - **Live network fees normalized:** inflated bundled fee baselines (Ethereum, BNB Smart Chain, Bitcoin family, Tron energy, Arbitrum One, Rootstock) are scaled down and combined multi-network assets resolve to their real underlying fee, so native Send fees stay live and unit-correct at realistic values.
 - **More reliable receive-address extraction:** extraction retries while native providers warm up, works when the wallet account loads late, and records only bounded diagnostics without addresses.
 - **Display names and peer card:** the Insert panel's **Exodus Test People** card lets you edit your display name, copy your own receive address, see tracked users and refresh the registry manually.
@@ -109,13 +120,13 @@ You don't need Node.js, Git, build tools or an existing Exodus install for eithe
    (Get-Item .\ExodusTest-Setup.exe).Length
    ```
 
-   Latest release (`v1.3.2`):
+   Latest release (`v1.3.3`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-Setup.exe` |
-   | Size | `190,760,960` bytes (~181.9 MB) |
-   | SHA-256 | `4fd6cfb63e9e75c706a6b9278fcd1c49fdc55f2fb39f2fbc96c1e7a10b0ac43a` |
+   | Size | `190,770,688` bytes (~181.9 MB) |
+   | SHA-256 | `4b1a3d24590309a66d32d6e8b0c8b5fa54e0118334c496c21da8168af539ed46` |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the file.
 3. Run it and click **Install & Launch**. You need about 450 MB of free disk space and no admin rights. The app installs to `%LOCALAPPDATA%\Programs\ExodusTest`, with **Exodus Test** shortcuts on your Desktop and Start Menu.
@@ -130,7 +141,7 @@ You don't need Node.js, Git, build tools or an existing Exodus install for eithe
 
 Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [`installer/ExodusTestSetup.cs`](installer/ExodusTestSetup.cs), build script: [`installer/build.ps1`](installer/build.ps1).
 
-**Upgrading from v1.2.0?** Run the v1.3.2 installer manually once — v1.2.0's updater module never loaded, so it cannot update itself. Your `%LOCALAPPDATA%\ExodusTest\userData` data is kept. v1.3.0 and v1.3.1 users update automatically to v1.3.2.
+**Upgrading from v1.2.0?** Run the v1.3.3 installer manually once — v1.2.0's updater module never loaded, so it cannot update itself. Your `%LOCALAPPDATA%\ExodusTest\userData` data is kept. v1.3.0, v1.3.1 and v1.3.2 users update automatically to v1.3.3.
 
 ### macOS Apple Silicon (arm64)
 
@@ -142,13 +153,13 @@ Optional flags for testers: `/silent /nolaunch /dir=<path>`. Installer source: [
    stat -f%z ExodusTest-arm64-mac.zip
    ```
 
-   Latest release (`v1.3.2`):
+   Latest release (`v1.3.3`):
 
    | | |
    | --- | --- |
    | File | `ExodusTest-arm64-mac.zip` (`ExodusTest.app` inside) |
-   | Size | `168,727,679` bytes (~160.9 MB) |
-   | SHA-256 | `3c6c420e916578ca1c443d0dd2f69912127ace2be40d5629a1e01a3ae0e0346f` |
+   | Size | `168,737,410` bytes (~160.9 MB) |
+   | SHA-256 | `cc0c0327ba53e4c97fd56d7b3fa64321d4af77217e6fd27ba096b889d63c472d` |
    | Requirements | macOS 12 Monterey or newer, Apple Silicon (arm64) only |
 
    The same values are in the release notes, the release's `SHASUMS256.txt` and `installer/release-manifest.json`. If they don't match, don't run the app.
@@ -249,6 +260,7 @@ The patches are written for Exodus Desktop 26.12.14. Other Exodus versions proba
 - **Start over:** **Reset Demo** wipes all simulated balances and transactions back to zero.
 - **Send:** the wallet's native Send flow works visually and is recorded as a simulated outgoing transaction. Nothing is sent to any blockchain. Pasting another Exodus Test profile's receive address sends fake coins to that profile through the same native Send flow (no extra peer screen or hint): the sender sees the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds before `Sent!`, and the recipient gets them about 2 seconds later with the native `Receiving...` toast and the standard 60-second pending flow. Pasting your own address shows the own-address warning. If the address is neither your own nor a registered Exodus Test peer, the app shows a clear warning instead of pretending the transfer was delivered. See [Sending to another Exodus Test user](#sending-to-another-exodus-test-user).
 - **Buy and Sell (simulated):** open the native **Buy and Sell** screen to buy fake crypto with simulated fiat or sell fake crypto for simulated USD cash. Every Exodus crypto asset and all 42 local currencies are selectable. Buy accepts a minimum of $30.00 USD and a maximum of $29,850.00 USD, both converted live into the selected local currency; the presets keep the native `$100 | $500 | MAX` layout (first preset is `MIN` with the converted minimum when it exceeds 100 local units, and typing an amount such as `30` in USD is accepted). Display-currency selection converts balances, prices, charts, history, Buy/Sell values and the allocation donut. No real payment, card, bank or blockchain transaction is ever made.
+- **Staking (simulated):** open **Staking Rewards** in the native navigation. All eight staking assets are enabled (Aptos, Cardano, Cosmos, Injective, Kava, Polygon, Solana, Tezos) and use the stock Exodus Staking screens with simulated balances and rewards. **Stake** moves simulated balance into a staking position; rewards accrue continuously at the card's APY; **Unstake** moves the amount into a pending unbonding position (Solana ~2 days, Polygon ~4 days, Aptos ~14 days, Cosmos/Injective/Kava ~21 days; Cardano and Tezos credit immediately). On Solana, Polygon and Aptos, matured unstakes show **READY TO CLAIM** in the Withdraw tab and are credited when you confirm Withdraw; Cosmos, Injective and Kava credit automatically when the period ends. Cosmos, Injective and Kava have the native automatic-restaking toggle, and Cosmos, Injective, Kava and Polygon can claim rewards from the Claim Reward tab. Pending unstakes survive reloads and backups. Nothing is staked on a real blockchain.
 - **Charts:** live prices and candles feed the native price chart.
 
 ---
@@ -257,9 +269,9 @@ The patches are written for Exodus Desktop 26.12.14. Other Exodus versions proba
 
 Each profile gets a private identity in `exodus-sim\identity.json` (display name, peer ID and its own raw receive addresses). On launch it asks the native wallet for every active receive address across all native portfolios/assets it can extract (165 assets in this build) and publishes a peer record containing only plain **one-way SHA-256 hashes** of those addresses. The record goes to the shared local relay folder and, when GitHub sync is enabled and a token is available, to the private registry repository `junoooo1/exodus-test-registry` under `registry/peers/<peerId>.json`.
 
-**GitHub token in v1.3.2 distributed builds (Windows and macOS):**
+**GitHub token in v1.3.2 and newer distributed builds (Windows and macOS):**
 
-Every v1.3.2 build includes a built-in GitHub token for `junoooo1/exodus-test-registry`, so publishing and Windows ↔ Mac sending work without pasting a token on either machine. The token is encrypted at build time with AES-256-GCM under a per-build random data key split into XOR shares; the two generated files (`src/app/main/sim-embedded-token.dat` and `src/app/main/sim-embedded-key.js`) are gitignored and never committed to this public repo. The main process decrypts the token in memory only and never exposes it to the UI. Diagnostics in the People card show `built-in app token`.
+Every v1.3.2+ build includes a built-in GitHub token for `junoooo1/exodus-test-registry`, so publishing and Windows ↔ Mac sending work without pasting a token on either machine. The token is encrypted at build time with AES-256-GCM under a per-build random data key split into XOR shares; the two generated files (`src/app/main/sim-embedded-token.dat` and `src/app/main/sim-embedded-key.js`) are gitignored and never committed to this public repo. The main process decrypts the token in memory only and never exposes it to the UI. Diagnostics in the People card show `built-in app token`.
 
 **Using your own token instead (optional):** a token saved in the app or set through `EXODUS_TEST_GITHUB_TOKEN` overrides the built-in token.
 
@@ -277,7 +289,7 @@ On macOS the app never runs `git credential fill` or `/usr/bin/git` (so it never
 1. They open their profile and copy their receive address for the asset (from the **Exodus Test People** card after pressing `Insert`, or from their native Receive screen). A display name is optional and only appears in the People card/registry.
 2. You open your profile, select the same asset, open the native **Send** flow and paste their exact receive address.
 3. Enter an amount (and optional note) and confirm. Send behaves like the original address-only Exodus flow — no peer hint or display-name label. You see the native `Sending <amount> <TICKER> to <address>` screen for about 2 seconds, then the original `Sent!` dialog.
-4. Recipient delivery starts about 2 seconds after your transaction is sent: through the shared local relay if you are on the same PC and share a relay folder, otherwise through the private GitHub registry. The transfer waits in the inbox until the 2-second delay has passed, then their profile credits the amount, shows the native `Receiving...` toast, stays pending for the standard 60 seconds, and confirms with `Received from <your raw address>`. Their history and details show your raw sender address, never your display name. Your outgoing transaction records the delivery channel (`relay` or `github`).
+4. Recipient delivery starts about 2 seconds after your transaction is sent: through the shared local relay if you are on the same PC and share a relay folder, otherwise through the private GitHub registry. The transfer waits in the inbox until the 2-second delay has passed, then their profile credits the amount, shows the native `Receiving...` toast, stays pending for the standard 60 seconds, and confirms with a `Confirmed` toast. Their history and details show your raw sender address, never your display name. Your outgoing transaction records the delivery channel (`relay` or `github`).
 
 **Privacy model:**
 
@@ -285,7 +297,7 @@ On macOS the app never runs `git credential fill` or `/usr/bin/git` (so it never
 - The sender's own address (needed so the recipient's history can show a real `From` address) is sealed with AES-256-GCM in `fromAddressSealed`: the key is derived from the recipient's raw address plus the transfer fields, and the authenticated data binds the transfer ID, peer IDs, asset, amount and delivery time. Only the intended recipient — who already knows their own raw address — can open it.
 - People who do not already have the exact address cannot look it up or recover it from the hashes. Each transfer carries a proof derived from the recipient's raw address and transfer fields, and `deliverAfter` is clamped between the send time and 10 minutes later. Tampering with the recipient proof, amount, sealed sender address or delivery time makes the transfer invalid, so it is rejected without crediting the recipient.
 - Display names are editable per profile and update the hashed record on the next sync, but they are never used in Send hints, incoming notifications, history or transaction details.
-- In v1.3.2 the People card no longer displays the tracked-users list; peer records are still published, matched and delivered through the same hashed registry and local relay.
+- Since v1.3.2 the People card no longer displays the tracked-users list; peer records are still published, matched and delivered through the same hashed registry and local relay.
 
 **Sync and relay settings (environment variables):**
 
@@ -295,9 +307,9 @@ On macOS the app never runs `git credential fill` or `/usr/bin/git` (so it never
 | `EXODUS_TEST_GITHUB_SYNC` | enabled (`1`) | Set to `0` to disable GitHub sync; local relay still works. |
 | `EXODUS_TEST_GITHUB_REPO` | `junoooo1/exodus-test-registry` | Private registry repository (`owner/name`). Must stay private. |
 | `EXODUS_TEST_GITHUB_BRANCH` | `main` | Branch used for registry writes. |
-| `EXODUS_TEST_GITHUB_TOKEN` | none (built-in encrypted token) | Optional GitHub token override. If unset, the app checks `GITHUB_TOKEN` / `GH_TOKEN`, then the token saved in-app (`exodus-sim\github-token.txt`), then the encrypted built-in app token shipped in v1.3.2 builds, then on Windows only Git Credential Manager (`git credential fill`). macOS skips `git` entirely. Tokens are never logged, displayed or written to the registry. |
+| `EXODUS_TEST_GITHUB_TOKEN` | none (built-in encrypted token) | Optional GitHub token override. If unset, the app checks `GITHUB_TOKEN` / `GH_TOKEN`, then the token saved in-app (`exodus-sim\github-token.txt`), then the encrypted built-in app token shipped in v1.3.2 and newer builds, then on Windows only Git Credential Manager (`git credential fill`). macOS skips `git` entirely. Tokens are never logged, displayed or written to the registry. |
 
-The app refreshes the registry every 15 seconds when authenticated (5 minutes without a token), removes its processed incoming transfer files after delivery, and keeps a local cache of hashed peer records in `exodus-sim\network-cache.json`. The **Exodus Test People** card in the `Insert` panel has the token box (**Save Token**, **Test Token**, **Clear Token**), **Publish Now**, **Refresh Now**, sync status pills and diagnostics; v1.3.2 hides the tracked-users list from the card. When a native Send target is neither your own address nor a registered peer, the app shows an unknown-recipient warning instead of `Sent!`; if a peer transfer cannot be delivered, it says so instead of claiming success.
+The app refreshes the registry every 15 seconds when authenticated (5 minutes without a token), removes its processed incoming transfer files after delivery, and keeps a local cache of hashed peer records in `exodus-sim\network-cache.json`. The **Exodus Test People** card in the `Insert` panel has the token box (**Save Token**, **Test Token**, **Clear Token**), **Publish Now**, **Refresh Now**, sync status pills and diagnostics; v1.3.2 and newer hide the tracked-users list from the card. When a native Send target is neither your own address nor a registered peer, the app shows an unknown-recipient warning instead of `Sent!`; if a peer transfer cannot be delivered, it says so instead of claiming success.
 
 ---
 
@@ -342,7 +354,7 @@ No. But I get why you'd ask. Running a random `.exe` from GitHub is exactly how 
 
 - cancels every `http://`, `https://`, `ws://` and `wss://` request coming from its windows (Electron `webRequest.onBeforeRequest`)
 - only fetches public market data from `api.coingecko.com`, `api.coinpaprika.com` and `api.binance.com`, plus live fiat exchange rates from `open.er-api.com`
-- if peer sync is enabled, talks to `api.github.com` only to read/write the private hashed peer registry (and local relay folder on the same PC); raw receive addresses are never uploaded, a GitHub token saved in the app stays in `exodus-sim\github-token.txt`, and the built-in token in v1.3.2 builds is stored encrypted (`sim-embedded-token.dat` + key shares in `sim-embedded-key.js`) and decrypted only in memory in the main process
+- if peer sync is enabled, talks to `api.github.com` only to read/write the private hashed peer registry (and local relay folder on the same PC); raw receive addresses are never uploaded, a GitHub token saved in the app stays in `exodus-sim\github-token.txt`, and the built-in token in v1.3.2 and newer builds is stored encrypted (`sim-embedded-token.dat` + key shares in `sim-embedded-key.js`) and decrypted only in memory in the main process
 - refuses to start if `--datadir` doesn't contain `ExodusTest` or points at the real Exodus data folder
 - has no accounts, analytics, telemetry, ads or remote control, and writes only inside its own data folder, the local relay folder and (when enabled) the configured private registry repo
 
@@ -378,7 +390,7 @@ No. But I get why you'd ask. Running a random `.exe` from GitHub is exactly how 
 - The release executable is **unsigned** (`NotSigned`), so Windows SmartScreen may warn.
 - I didn't run an antivirus scan. Windows Defender was disabled on the machine I built this on, so I'm **not** claiming "0 detections". If you want an AV opinion, upload the exe to VirusTotal yourself. Unsigned, niche Electron apps often get heuristic flags, so a couple of warnings wouldn't shock me. That's why the source and the verification script are here.
 - AI assisted with the code. I reviewed and tested it, but there can still be bugs I don't know about.
-- v1.3.2 builds carry an encrypted built-in GitHub token for the private registry repo. It is never in this public repo, but because the app decrypts it automatically, the key shares are inside the app bundle; treat the encryption as protection against plaintext and casual extraction, not as an unrecoverable vault.
+- v1.3.2 and newer builds carry an encrypted built-in GitHub token for the private registry repo. It is never in this public repo, but because the app decrypts it automatically, the key shares are inside the app bundle; treat the encryption as protection against plaintext and casual extraction, not as an unrecoverable vault.
 
 ---
 

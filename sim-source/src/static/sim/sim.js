@@ -284,7 +284,7 @@
     matic: 4.2, polygon: 4.2, avalanchec: 5.6, bsc: 3.1, bnbmainnet: 3.1,
     tronmainnet: 4.3, algorand: 4.9, aptos: 6.8, sui: 2.4, tezos: 5.2,
     ton: 3.8, hedera: 6.5, filecoin: 4.0, osmosis: 9.5, injective: 11.2,
-    internetcomputer: 9.8
+    kava: 12.6, internetcomputer: 9.8
   };
   var STAKE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -906,6 +906,12 @@
         modalVisible: false, modalData: null
       }
     },
+    nativeStaking: {
+      autoCompound: null,
+      caps: {},
+      invalidate: false,
+      lastWarnAt: 0
+    },
     reconcileTimer: null,
     reconcileScheduled: false,
     domDebounce: null,
@@ -1345,11 +1351,12 @@
   function accountLedger(state, acct) {
     var id = normalizeWalletAccountName(acct);
     var st = state || SIM.state;
-    if (!st) return { holdings: {}, staking: {}, stakingEvents: [] };
+    if (!st) return { holdings: {}, staking: {}, unstaking: {}, stakingEvents: [] };
     if (id === 'exodus_0') {
       return {
         holdings: st.holdings && typeof st.holdings === 'object' ? st.holdings : {},
         staking: st.staking && typeof st.staking === 'object' ? st.staking : {},
+        unstaking: st.unstaking && typeof st.unstaking === 'object' && !Array.isArray(st.unstaking) ? st.unstaking : {},
         stakingEvents: Array.isArray(st.stakingEvents) ? st.stakingEvents : []
       };
     }
@@ -1357,12 +1364,13 @@
     return {
       holdings: extra && extra.holdings && typeof extra.holdings === 'object' ? extra.holdings : {},
       staking: extra && extra.staking && typeof extra.staking === 'object' ? extra.staking : {},
+      unstaking: extra && extra.unstaking && typeof extra.unstaking === 'object' && !Array.isArray(extra.unstaking) ? extra.unstaking : {},
       stakingEvents: extra && Array.isArray(extra.stakingEvents) ? extra.stakingEvents : []
     };
   }
 
   function simLedgerFor(acct) {
-    if (!SIM.state) return { holdings: {}, staking: {}, stakingEvents: [] };
+    if (!SIM.state) return { holdings: {}, staking: {}, unstaking: {}, stakingEvents: [] };
     return accountLedger(SIM.state, acct);
   }
 
@@ -1423,10 +1431,35 @@
     return pos ? liveRewardsFor(pos, Date.now()) : 0;
   }
 
-  // Everything the portfolio counts for an asset: spendable + staked + rewards.
+  // Pending unbonding positions for an asset. Positions whose availableAt has
+  // passed are withdrawable (manual claim) or already credited by sim-main
+  // for automatic-claim chains.
+  function pendingUnstakesOf(name, acct) {
+    var ledger = simLedgerFor(resolveAccountArg(acct));
+    var map = ledger.unstaking;
+    var list = map && Array.isArray(map[name]) ? map[name] : [];
+    return list;
+  }
+
+  function pendingUnstakeTotals(name, acct, nowMs) {
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    var deactivating = 0;
+    var withdrawable = 0;
+    pendingUnstakesOf(name, acct).forEach(function (p) {
+      var amt = Math.max(0, num(p && p.amount, 0));
+      if (!(amt > 0)) return;
+      var at = new Date(p && p.availableAt).getTime();
+      if (Number.isFinite(at) && at <= now) withdrawable += amt;
+      else deactivating += amt;
+    });
+    return { deactivating: deactivating, withdrawable: withdrawable, total: deactivating + withdrawable };
+  }
+
+  // Everything the portfolio counts for an asset: spendable + staked + pending
+  // unbonding + unclaimed rewards.
   function totalUnitsOf(name, acct) {
     var id = resolveAccountArg(acct);
-    return holdingOf(name, id) + stakedUnitsOf(name, id) + accruedRewardsOf(name, id);
+    return holdingOf(name, id) + stakedUnitsOf(name, id) + pendingUnstakeTotals(name, id).total + accruedRewardsOf(name, id);
   }
 
   function stakingPositionCount(acct) {
@@ -1440,7 +1473,10 @@
     var h = l.holdings || {};
     var s = l.staking || {};
     Object.keys(h).forEach(function (n) { if (num(h[n], 0) > 0 && !seen[n]) { seen[n] = true; out.push(n); } });
-    Object.keys(s).forEach(function (n) { if (s[n] && num(s[n].staked, 0) > 0 && !seen[n]) { seen[n] = true; out.push(n); } });
+    Object.keys(s).forEach(function (n) { if (s[n] && (num(s[n].staked, 0) > 0 || num(s[n].rewards, 0) > 0) && !seen[n]) { seen[n] = true; out.push(n); } });
+    Object.keys(l.unstaking || {}).forEach(function (n) {
+      if (!seen[n] && pendingUnstakeTotals(n, id).total > 0) { seen[n] = true; out.push(n); }
+    });
     return out;
   }
 
@@ -1462,6 +1498,748 @@
       total += portfolioTotalUsd(id);
     });
     return total;
+  }
+
+  /* ---- Native Staking bridge (simulated) --------------------------------- */
+  //
+  // The stock Exodus Staking UI (/earnRewards) renders whatever the asset's
+  // native `asset.api.staking` methods return. Wrap those five methods so the
+  // real native dashboard, asset pages, forms, confirm dialogs and history
+  // read/write the local simulation ledger instead of the network-backed
+  // implementation. `getCapabilities` stays untouched so every asset keeps
+  // its stock capability flags, targets, fee asset and operation shapes.
+
+  var NATIVE_STAKE_NAMES = ['aptos', 'cardano', 'cosmos', 'injective', 'kava', 'polygon', 'solana', 'tezos'];
+  var NATIVE_STAKE_MIN = {
+    solana: 1.003, cardano: 5, cosmos: 0.01, aptos: 11,
+    injective: 0.01, kava: 0.01, polygon: 1, tezos: 1
+  };
+  var NATIVE_STAKE_MIN_UNSTAKE = { aptos: 10 };
+  var NATIVE_AUTO_COMPOUND_KEY = 'exodus:sim-staking:auto-compound';
+
+  function nativeStakeRound8(n) {
+    var v = Number(n);
+    if (!Number.isFinite(v)) return 0;
+    return Math.round(v * 1e8) / 1e8;
+  }
+
+  function nativeStakeMin(name) {
+    var v = NATIVE_STAKE_MIN[name];
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  function nativeStakeUnit(asset, value) {
+    var a = asset;
+    if (!a || !a.currency) return null;
+    var cur = a.currency;
+    var n = Number(value);
+    if (!Number.isFinite(n) || n < 0) n = 0;
+    try {
+      var parsed = cur.parse(amountToString(n) + ' ' + cur.defaultUnit.unitName);
+      if (parsed) return parsed;
+    } catch (e) { /* ignore */ }
+    try { return cur.defaultUnit(n); } catch (e2) {
+      try { return cur.ZERO; } catch (e3) { return null; }
+    }
+  }
+
+  function nativeStakeFeeAsset(asset) {
+    return asset && asset.feeAsset ? asset.feeAsset : asset;
+  }
+
+  function nativeStakeFeeZero(asset) {
+    var fa = nativeStakeFeeAsset(asset);
+    try {
+      if (fa && fa.currency && fa.currency.ZERO) return fa.currency.ZERO;
+    } catch (e) { /* ignore */ }
+    try { return nativeStakeUnit(fa, 0); } catch (e2) { return null; }
+  }
+
+  function nativeStakeUnitToNumber(asset, u) {
+    if (u === null || u === undefined) return NaN;
+    if (typeof u === 'number') return Number.isFinite(u) ? u : NaN;
+    if (typeof u === 'string') return parseAmount(u);
+    try {
+      if (typeof u.toDefaultNumber === 'function') {
+        var n = Number(u.toDefaultNumber());
+        if (Number.isFinite(n)) return n;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof u.toDefaultString === 'function') {
+        var s = parseAmount(String(u.toDefaultString({ unit: false })));
+        if (Number.isFinite(s)) return s;
+      }
+    } catch (e2) { /* ignore */ }
+    try {
+      if (typeof u.toString === 'function') {
+        var t = parseAmount(String(u.toString({ unit: false })));
+        if (Number.isFinite(t)) return t;
+      }
+    } catch (e3) { /* ignore */ }
+    return NaN;
+  }
+
+  function nativeAutoCompoundMap() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(NATIVE_AUTO_COMPOUND_KEY) || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch (e) { return {}; }
+  }
+
+  function nativeAutoCompoundActive(acct, assetName) {
+    var m = nativeAutoCompoundMap();
+    return m[walletAccountIdOf(acct) + ':' + simAssetKey(assetName)] === true;
+  }
+
+  function setNativeAutoCompound(acct, assetName, enabled) {
+    var m = nativeAutoCompoundMap();
+    var k = walletAccountIdOf(acct) + ':' + simAssetKey(assetName);
+    if (enabled) m[k] = true;
+    else delete m[k];
+    try { localStorage.setItem(NATIVE_AUTO_COMPOUND_KEY, JSON.stringify(m)); } catch (e) { /* ignore */ }
+  }
+
+  function nativeStakeCaps(asset) {
+    try {
+      var st = SIM.nativeStaking;
+      if (!st.caps) st.caps = {};
+      var name = simAssetKey(asset && asset.name);
+      if (!name) return null;
+      if (st.caps[name]) return st.caps[name];
+      var api = asset && asset.api && asset.api.staking;
+      if (!api || typeof api.getCapabilities !== 'function') return null;
+      var caps = api.getCapabilities({ asset: asset });
+      if (caps && typeof caps === 'object') {
+        st.caps[name] = caps;
+        return caps;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function nativeStakeClaimedRewards(name, acct) {
+    var total = 0;
+    try {
+      var ledger = simLedgerFor(acct);
+      (ledger.stakingEvents || []).forEach(function (ev) {
+        if (!ev || ev.kind !== 'reward') return;
+        if (simAssetKey(ev.assetName) !== name) return;
+        total += num(ev.amount, 0);
+      });
+    } catch (e) { /* ignore */ }
+    try {
+      ((SIM.state && SIM.state.transactions) || []).forEach(function (t) {
+        if (!t || t.kind !== 'reward') return;
+        if (simAssetKey(t.assetName) !== name) return;
+        if (normalizeWalletAccountName(t.walletAccount) !== acct) return;
+        total += num(t.amount, 0);
+      });
+    } catch (e2) { /* ignore */ }
+    return total;
+  }
+
+  function nativeStakeStateFor(asset, params) {
+    var name = simAssetKey(asset && asset.name);
+    var acct = walletAccountIdOf(params && params.walletAccount);
+    var caps = nativeStakeCaps(asset);
+    if (!asset || !asset.currency) return null;
+    var now = Date.now();
+    var staked = nativeStakeRound8(Math.max(0, stakedUnitsOf(name, acct)));
+    var live = nativeStakeRound8(Math.max(0, accruedRewardsOf(name, acct)));
+    var pending = pendingUnstakeTotals(name, acct, now);
+    var pendingDeactivating = nativeStakeRound8(Math.max(0, pending.deactivating));
+    var pendingWithdrawable = nativeStakeRound8(Math.max(0, pending.withdrawable));
+    // Rewards-only entries (claimable-reward assets whose stake was fully
+    // unstaked) keep the stock overview reachable so Claim Reward still works.
+    var hasPos = staked > 0 || pendingDeactivating > 0 || pendingWithdrawable > 0 || live > 0;
+    var earned = nativeStakeRound8(Math.max(0, live) + Math.max(0, nativeStakeClaimedRewards(name, acct)));
+    var target = null;
+    try {
+      if (caps && caps.target) target = caps.target.default || caps.target;
+    } catch (eT) { /* ignore */ }
+    var positions = [];
+    try {
+      if (staked > 0) {
+        var active = { id: name + '-active', status: 'active', amount: nativeStakeUnit(asset, staked) };
+        if (target) active.target = target;
+        positions.push(active);
+      }
+      pendingUnstakesOf(name, acct).forEach(function (p) {
+        var amt = nativeStakeRound8(num(p && p.amount, 0));
+        if (!(amt > 0)) return;
+        var at = new Date(p && p.availableAt).getTime();
+        var matured = Number.isFinite(at) && at <= now;
+        var entry = {
+          id: String((p && p.id) || ('up-' + positions.length)),
+          status: matured ? 'withdrawable' : 'deactivating',
+          amount: nativeStakeUnit(asset, amt)
+        };
+        if (target) entry.target = target;
+        if (Number.isFinite(at) && !matured) entry.availableAt = at;
+        positions.push(entry);
+      });
+    } catch (eP) { /* ignore */ }
+    var state = {
+      loaded: true,
+      isStaking: staked > 0,
+      hasPosition: hasPos,
+      totals: {
+        staking: nativeStakeUnit(asset, 0),
+        staked: nativeStakeUnit(asset, staked),
+        unstaking: nativeStakeUnit(asset, pendingDeactivating),
+        unstaked: nativeStakeUnit(asset, pendingWithdrawable),
+        rewards: nativeStakeUnit(asset, live)
+      },
+      earned: nativeStakeUnit(asset, earned),
+      positions: positions
+    };
+    if (target) state.target = target;
+    if (staked > 0) {
+      try {
+        var pos = (simLedgerFor(acct).staking || {})[name] || {};
+        var last = new Date(pos.lastAccrual || pos.since || now).getTime();
+        if (!Number.isFinite(last)) last = now;
+        var interval = caps && caps.rewards ? Number(caps.rewards.approxIntervalMs) : 0;
+        if (!Number.isFinite(interval) || !(interval > 0)) interval = 24 * 60 * 60 * 1000;
+        var next = last + interval;
+        if (next <= now) next = last + (Math.floor((now - last) / interval) + 1) * interval;
+        state.nextRewardAt = next;
+      } catch (eN) { /* ignore */ }
+    }
+    if (caps && caps.operations && caps.operations.setAutoCompound) {
+      state.autoCompound = { enabled: true, active: nativeAutoCompoundActive(acct, name) };
+    }
+    return state;
+  }
+
+  function nativeStakeLimitsFor(asset, params) {
+    if (!asset || !asset.currency) return null;
+    var name = simAssetKey(asset.name);
+    var acct = walletAccountIdOf(params && params.walletAccount);
+    var op = String((params && params.operation) || '');
+    var feeZero = nativeStakeFeeZero(asset);
+    if (op === 'stake') {
+      var holding = nativeStakeRound8(Math.max(0, holdingOf(name, acct)));
+      return {
+        min: nativeStakeUnit(asset, nativeStakeMin(name)),
+        max: nativeStakeUnit(asset, holding),
+        reserve: nativeStakeUnit(asset, 0),
+        estimatedFee: feeZero
+      };
+    }
+    if (op === 'unstake') {
+      var staked = nativeStakeRound8(Math.max(0, stakedUnitsOf(name, acct)));
+      var lim = { max: nativeStakeUnit(asset, staked), estimatedFee: feeZero };
+      var minUn = NATIVE_STAKE_MIN_UNSTAKE[name];
+      if (minUn > 0) lim.min = nativeStakeUnit(asset, minUn);
+      return lim;
+    }
+    if (op === 'claimRewards') {
+      var rewards = nativeStakeRound8(Math.max(0, accruedRewardsOf(name, acct)));
+      return { max: nativeStakeUnit(asset, rewards), estimatedFee: feeZero };
+    }
+    if (op === 'claimUnstaked') {
+      var pending = pendingUnstakeTotals(name, acct);
+      return { max: nativeStakeUnit(asset, nativeStakeRound8(Math.max(0, pending.withdrawable))), estimatedFee: feeZero };
+    }
+    if (op === 'setAutoCompound') {
+      return { max: nativeStakeUnit(asset, 0), estimatedFee: feeZero };
+    }
+    return null;
+  }
+
+  function nativeStakeCheck(asset, params) {
+    var name = simAssetKey(asset && asset.name);
+    var acct = walletAccountIdOf(params && params.walletAccount);
+    var operation = String((params && params.operation) || 'stake');
+    var caps = nativeStakeCaps(asset);
+    var ops = caps && caps.operations ? caps.operations : {};
+    var out = {
+      check: { ok: false, reasonCode: 'OPERATION_UNSUPPORTED' },
+      operation: operation, caps: caps, acct: acct, name: name,
+      amount: 0, full: false, enabled: false
+    };
+    if (!caps || !asset || !asset.currency) return out;
+    var p = params || {};
+
+    if (operation === 'stake') {
+      if (!ops.stake) return out;
+      var holding = nativeStakeRound8(Math.max(0, holdingOf(name, acct)));
+      var minStake = nativeStakeMin(name);
+      var whole = ops.stake.amount === 'wholeBalance';
+      var amount = 0;
+      if (p.isMax === true || whole) {
+        amount = holding;
+      } else if (p.amount !== undefined && p.amount !== null && p.amount !== '') {
+        amount = nativeStakeUnitToNumber(asset, p.amount);
+        if (!Number.isFinite(amount) || amount < 0) amount = 0;
+        amount = nativeStakeRound8(amount);
+        if (amount > holding + 1e-12) {
+          out.check = {
+            ok: false,
+            reasonCode: 'INSUFFICIENT_BALANCE',
+            shortfall: nativeStakeUnit(asset, Math.max(0, nativeStakeRound8(amount - holding))),
+            shortfallAssetName: name
+          };
+          return out;
+        }
+      }
+      if (!(amount > 0) || amount < minStake - 1e-12) {
+        out.check = { ok: false, reasonCode: 'BELOW_MINIMUM' };
+        return out;
+      }
+      out.amount = nativeStakeRound8(amount);
+      out.full = out.amount >= holding - 1e-12;
+      out.check = { ok: true };
+      return out;
+    }
+
+    if (operation === 'unstake') {
+      if (!ops.unstake) return out;
+      var staked = nativeStakeRound8(Math.max(0, stakedUnitsOf(name, acct)));
+      if (!(staked > 0)) {
+        out.check = { ok: false, reasonCode: 'NOTHING_TO_UNSTAKE' };
+        return out;
+      }
+      var unMode = ops.unstake.amount;
+      var minUn = NATIVE_STAKE_MIN_UNSTAKE[name] || 0;
+      var minStake2 = nativeStakeMin(name);
+      var unAmount = staked;
+      var unFull = true;
+      if (unMode === 'none' || unMode === 'wholeBalance' || p.isMax === true) {
+        unFull = true;
+        unAmount = staked;
+      } else if (p.amount !== undefined && p.amount !== null && p.amount !== '') {
+        var req = nativeStakeUnitToNumber(asset, p.amount);
+        if (!Number.isFinite(req) || req < 0) req = 0;
+        req = nativeStakeRound8(req);
+        if (req > staked + 1e-12) {
+          out.check = { ok: false, reasonCode: 'UNSTAKE_EXCEEDS_STAKED' };
+          return out;
+        }
+        if (req >= staked - 1e-12) {
+          unFull = true;
+          unAmount = staked;
+        } else {
+          if (minUn > 0 && req < minUn - 1e-12) {
+            out.check = { ok: false, reasonCode: 'UNSTAKE_BELOW_MINIMUM' };
+            return out;
+          }
+          if (!(req > 0)) {
+            out.check = { ok: false, reasonCode: minUn > 0 ? 'UNSTAKE_BELOW_MINIMUM' : 'NOTHING_TO_UNSTAKE' };
+            return out;
+          }
+          var remaining = nativeStakeRound8(staked - req);
+          if (remaining > 0 && remaining < minStake2 - 1e-12) {
+            out.check = { ok: false, reasonCode: 'REMAINING_STAKE_BELOW_MINIMUM' };
+            return out;
+          }
+          unFull = false;
+          unAmount = req;
+        }
+      } else {
+        // Amount-optional operations treat an empty intent as the full stake.
+        unFull = true;
+        unAmount = staked;
+      }
+      out.amount = unFull ? staked : unAmount;
+      out.full = unFull;
+      out.check = { ok: true };
+      return out;
+    }
+
+    if (operation === 'claimRewards') {
+      if (!ops.claimRewards) return out;
+      if (nativeAutoCompoundActive(acct, name)) {
+        out.check = { ok: false, reasonCode: 'OPERATION_UNSUPPORTED' };
+        return out;
+      }
+      var rewards = nativeStakeRound8(Math.max(0, accruedRewardsOf(name, acct)));
+      if (!(rewards > 0)) {
+        out.check = { ok: false, reasonCode: 'NOTHING_TO_CLAIM' };
+        return out;
+      }
+      out.amount = rewards;
+      out.full = true;
+      out.check = { ok: true };
+      return out;
+    }
+
+    if (operation === 'claimUnstaked') {
+      if (!ops.claimUnstaked) return out;
+      var ready = pendingUnstakeTotals(name, acct);
+      if (!(ready.withdrawable > 0)) {
+        out.check = { ok: false, reasonCode: 'NOTHING_TO_CLAIM' };
+        return out;
+      }
+      out.amount = nativeStakeRound8(Math.max(0, ready.withdrawable));
+      out.full = true;
+      out.check = { ok: true };
+      return out;
+    }
+
+    if (operation === 'setAutoCompound') {
+      if (!ops.setAutoCompound) return out;
+      var cur = nativeAutoCompoundActive(acct, name);
+      out.enabled = p.enabled === undefined ? !cur : p.enabled === true;
+      out.full = true;
+      out.check = { ok: true };
+      return out;
+    }
+
+    return out;
+  }
+
+  function nativeStakeRejectError(reasonCode, extra) {
+    var err = new Error('Staking operation rejected: ' + String(reasonCode || ''));
+    err.name = 'StakingRejectionError';
+    err.reasonCode = reasonCode;
+    if (extra && typeof extra === 'object') {
+      Object.keys(extra).forEach(function (k) { err[k] = extra[k]; });
+    }
+    return err;
+  }
+
+  function nativeStakeSubmitError(message) {
+    var err = new Error(String(message || 'Staking operation failed.'));
+    err.name = 'StakingSubmitError';
+    err.txIds = [];
+    return err;
+  }
+
+  function nativeStakeLatestEventTxId(acct, assetName, kind) {
+    try {
+      var ledger = simLedgerFor(acct);
+      var evs = ledger.stakingEvents || [];
+      for (var i = evs.length - 1; i >= 0; i--) {
+        var ev = evs[i];
+        if (!ev) continue;
+        if (ev.kind !== kind) continue;
+        if (simAssetKey(ev.assetName) !== assetName) continue;
+        if (ev.txId) return String(ev.txId);
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  async function nativeStakePrepare(asset, params) {
+    var r = nativeStakeCheck(asset, params);
+    if (!r.check.ok) {
+      var extra = {};
+      if (r.check.shortfall) extra.shortfall = r.check.shortfall;
+      if (r.check.shortfallAssetName) extra.shortfallAssetName = r.check.shortfallAssetName;
+      throw nativeStakeRejectError(r.check.reasonCode, extra);
+    }
+    var plan = {
+      operation: r.operation,
+      amount: nativeStakeUnit(asset, r.operation === 'setAutoCompound' ? 0 : r.amount),
+      fee: nativeStakeFeeZero(asset),
+      txs: [{}],
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      walletAccount: r.acct,
+      feeAssetName: (r.caps && r.caps.feeAssetName) || (asset.feeAsset && asset.feeAsset.name) || asset.name
+    };
+    if (r.operation === 'setAutoCompound') plan.enabled = r.enabled === true;
+    try {
+      Object.defineProperty(plan, '__xtSimStake', {
+        value: { operation: r.operation, amount: r.amount, full: r.full === true, enabled: r.enabled === true },
+        enumerable: false, configurable: true, writable: true
+      });
+    } catch (e) { /* ignore */ }
+    return plan;
+  }
+
+  async function nativeStakeSubmit(asset, params) {
+    var p = params || {};
+    var plan = p.plan;
+    if (!plan || typeof plan !== 'object') throw nativeStakeSubmitError('Missing staking plan.');
+    if (plan.expiresAt && Date.now() > plan.expiresAt) throw nativeStakeRejectError('PLAN_EXPIRED');
+    var name = simAssetKey(asset && asset.name);
+    var acct = walletAccountIdOf(plan.walletAccount || p.walletAccount);
+    var meta = plan.__xtSimStake;
+    var op = String((meta && meta.operation) || plan.operation || '');
+    if (typeof p.onProgress === 'function') {
+      try { p.onProgress({ index: 0, total: 1 }); } catch (eP) { /* ignore */ }
+    }
+    var txIds = [];
+    if (op === 'setAutoCompound') {
+      var enabled = meta ? meta.enabled === true : plan.enabled === true;
+      setNativeAutoCompound(acct, name, enabled);
+      txIds = ['simauto-' + Date.now().toString(36)];
+    } else if (op === 'stake' || op === 'unstake' || op === 'claimRewards' || op === 'claimUnstaked') {
+      var amount = meta ? num(meta.amount, 0) : nativeStakeUnitToNumber(asset, plan.amount);
+      var full = meta ? meta.full === true : false;
+      var caps = nativeStakeCaps(asset);
+      var res = null;
+      var txId = '';
+      if (op === 'stake') {
+        res = await simAction('stake', {
+          assetName: name, amount: nativeStakeRound8(amount),
+          apy: stakeApyFor(name), walletAccount: acct
+        });
+        if (res && res.ok) txId = nativeStakeLatestEventTxId(acct, name, 'stake');
+      } else if (op === 'unstake') {
+        var payload = { assetName: name, walletAccount: acct };
+        if (!full) payload.amount = nativeStakeRound8(amount);
+        // Unbonding chains move the stake into a pending position (deactivating,
+        // then withdrawable or automatically credited). Instant chains
+        // (unbonding.kind === "none") credit the spendable balance right away.
+        if (caps && caps.unbonding && caps.unbonding.kind !== 'none') {
+          var duration = Number(caps.unbonding.approxDurationMs);
+          payload.unbondingMs = Number.isFinite(duration) && duration > 0 ? duration : 0;
+          payload.autoRelease = caps.claimUnstaked === 'automatic';
+          payload.foldRewards = !!(caps.rewards && caps.rewards.distribution === 'autoCompound');
+        }
+        res = await simAction('unstake', payload);
+        if (res && res.ok) txId = nativeStakeLatestEventTxId(acct, name, 'unstake');
+      } else if (op === 'claimUnstaked') {
+        res = await simAction('claimUnstaked', { assetName: name, walletAccount: acct });
+        if (res && res.ok) txId = String(res.txId || nativeStakeLatestEventTxId(acct, name, 'withdraw') || '');
+      } else {
+        res = await simAction('claimRewards', { assetName: name, walletAccount: acct });
+        if (res && res.ok) txId = String((res.transaction && res.transaction.txId) || '');
+      }
+      if (!res || !res.ok) throw nativeStakeSubmitError((res && res.error) || 'Unable to complete the staking operation.');
+      if (txId) txIds = [txId];
+    } else {
+      throw nativeStakeRejectError('OPERATION_UNSUPPORTED');
+    }
+    try { if (typeof p.onProgress === 'function') p.onProgress({ index: 1, total: 1 }); } catch (eP2) { /* ignore */ }
+    try { forceNativeStakingRefresh(); } catch (eR) { /* ignore */ }
+    return { txIds: txIds };
+  }
+
+  function makeNativeStakingWrappers(asset) {
+    return {
+      getStakingState: function (params) {
+        try { return nativeStakeStateFor(asset, params || {}); } catch (e) {
+          console.warn('[Exodus Test] staking state failed:', e && e.message ? e.message : e);
+          return null;
+        }
+      },
+      getLimits: function (params) {
+        try { return nativeStakeLimitsFor(asset, params || {}); } catch (e) { return null; }
+      },
+      canPerform: function (params) {
+        try { return nativeStakeCheck(asset, params || {}).check; } catch (e) {
+          return { ok: false, reasonCode: 'NOT_LOADED' };
+        }
+      },
+      prepare: function (params) {
+        return nativeStakePrepare(asset, params || {});
+      },
+      submit: function (params) {
+        return nativeStakeSubmit(asset, params || {});
+      }
+    };
+  }
+
+  function installNativeStakingWrappers() {
+    var assets;
+    try { assets = getAssets(); } catch (e) { return false; }
+    if (!assets) return false;
+    var changed = false;
+    for (var i = 0; i < NATIVE_STAKE_NAMES.length; i++) {
+      var name = NATIVE_STAKE_NAMES[i];
+      var asset = assets[name];
+      var api = asset && asset.api && asset.api.staking;
+      if (!api || typeof api.getStakingState !== 'function' || typeof api.getLimits !== 'function' ||
+          typeof api.canPerform !== 'function' || typeof api.prepare !== 'function' ||
+          typeof api.submit !== 'function') continue;
+      if (api.__xtSimNativeStaking === true &&
+          api.getStakingState.__xtSimStaking === true &&
+          api.getLimits.__xtSimStaking === true &&
+          api.canPerform.__xtSimStaking === true &&
+          api.prepare.__xtSimStaking === true &&
+          api.submit.__xtSimStaking === true) continue;
+      var w = makeNativeStakingWrappers(asset);
+      var ok = true;
+      Object.keys(w).forEach(function (k) {
+        var fn = w[k];
+        try { fn.__xtSimStaking = true; } catch (eM) { /* ignore */ }
+        try { api[k] = fn; } catch (e1) { /* ignore */ }
+        if (api[k] !== fn) {
+          try { Object.defineProperty(api, k, { value: fn, configurable: true, writable: true, enumerable: true }); } catch (e2) { /* ignore */ }
+        }
+        if (api[k] !== fn) ok = false;
+      });
+      if (ok) {
+        try { api.__xtSimNativeStaking = true; } catch (e3) { /* ignore */ }
+        changed = true;
+      }
+    }
+    if (changed) {
+      try {
+        SIM.nativeStaking.caps = {};
+        SIM.nativeStaking.invalidate = true;
+      } catch (e4) { /* ignore */ }
+    }
+    return changed;
+  }
+
+  function nativeStakingMetaReady(s) {
+    try {
+      var st = s || currentStoreState();
+      if (!st) return false;
+      var enabled = st.enabledAssets && st.enabledAssets.data;
+      if (!enabled || typeof enabled !== 'object') return false;
+      for (var i = 0; i < NATIVE_STAKE_NAMES.length; i++) {
+        if (enabled[NATIVE_STAKE_NAMES[i]] !== true) return false;
+      }
+      var apy = st.apyRates && st.apyRates.data;
+      if (!apy || typeof apy !== 'object') return false;
+      for (var j = 0; j < NATIVE_STAKE_NAMES.length; j++) {
+        var n = NATIVE_STAKE_NAMES[j];
+        if (Math.abs(num(apy[n], -1) - stakeApyFor(n)) > 1e-9) return false;
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function nativeStakingDispatchMeta(s) {
+    var changed = false;
+    try {
+      var st = s || currentStoreState();
+      if (!st || !window.store) return false;
+      var enabled = st.enabledAssets && st.enabledAssets.data;
+      var needsEnabled = !(enabled && typeof enabled === 'object');
+      if (!needsEnabled) {
+        for (var i = 0; i < NATIVE_STAKE_NAMES.length; i++) {
+          if (enabled[NATIVE_STAKE_NAMES[i]] !== true) { needsEnabled = true; break; }
+        }
+      }
+      if (needsEnabled) {
+        var nextEnabled = {};
+        if (enabled && typeof enabled === 'object') {
+          Object.keys(enabled).forEach(function (k) {
+            if (k === 'enabled' && enabled[k] && typeof enabled[k] === 'object') return;
+            if (enabled[k]) nextEnabled[k] = true;
+          });
+          if (enabled.enabled && typeof enabled.enabled === 'object') {
+            Object.keys(enabled.enabled).forEach(function (k) {
+              if (enabled.enabled[k]) nextEnabled[k] = true;
+            });
+          }
+        }
+        for (var e = 0; e < NATIVE_STAKE_NAMES.length; e++) nextEnabled[NATIVE_STAKE_NAMES[e]] = true;
+        try {
+          window.store.dispatch({ type: 'EVENT_ENABLEDASSETS_ENABLEDASSETS', payload: nextEnabled });
+          changed = true;
+        } catch (e1) { /* ignore */ }
+      }
+      var apy = st.apyRates && st.apyRates.data;
+      var needsApy = !(apy && typeof apy === 'object');
+      if (!needsApy) {
+        for (var j = 0; j < NATIVE_STAKE_NAMES.length; j++) {
+          var n = NATIVE_STAKE_NAMES[j];
+          if (!Number.isFinite(Number(apy[n])) || Math.abs(Number(apy[n]) - stakeApyFor(n)) > 1e-9) {
+            needsApy = true;
+            break;
+          }
+        }
+      }
+      if (needsApy) {
+        var nextApy = {};
+        if (apy && typeof apy === 'object') {
+          Object.keys(apy).forEach(function (k) {
+            var v = Number(apy[k]);
+            if (Number.isFinite(v)) nextApy[k] = v;
+          });
+        }
+        for (var a = 0; a < NATIVE_STAKE_NAMES.length; a++) {
+          nextApy[NATIVE_STAKE_NAMES[a]] = stakeApyFor(NATIVE_STAKE_NAMES[a]);
+        }
+        try {
+          window.store.dispatch({ type: 'EVENT_APYRATES_APYRATES', payload: nextApy });
+          changed = true;
+        } catch (e2) { /* ignore */ }
+      }
+    } catch (e) { /* ignore */ }
+    return changed;
+  }
+
+  function forceNativeStakingRefresh() {
+    if (!window.store || typeof window.store.getState !== 'function') return;
+    try { installNativeStakingWrappers(); } catch (e0) { /* ignore */ }
+    var was = SIM.applying;
+    SIM.applying = true;
+    try {
+      var s = window.store.getState();
+      nativeStakingDispatchMeta(s);
+      dispatchTxLog(window.store.getState());
+    } catch (e1) { /* ignore */ }
+    finally { if (!was) SIM.applying = false; }
+  }
+
+  function accountHasStake(acct) {
+    try {
+      var id = walletAccountIdOf(acct);
+      var ledger = simLedgerFor(id);
+      var staking = ledger.staking || {};
+      if (Object.keys(staking).some(function (n) {
+        var p = staking[n];
+        return p && (num(p.staked, 0) > 0 || num(p.rewards, 0) > 0);
+      })) return true;
+      var unstaking = ledger.unstaking || {};
+      return Object.keys(unstaking).some(function (n) { return pendingUnstakeTotals(n, id).total > 0; });
+    } catch (e) { return false; }
+  }
+
+  // Pending maturity flips deactivating -> withdrawable based on wall-clock
+  // time; track a signature so the periodic tick refreshes the mirrored
+  // native balance fields (stakingState itself recomputes when txLog refreshes).
+  function pendingUnstakeStatusSig(acct) {
+    try {
+      var id = walletAccountIdOf(acct);
+      return NATIVE_STAKE_NAMES.map(function (n) {
+        var t = pendingUnstakeTotals(n, id);
+        return n + ':' + nativeStakeRound8(t.deactivating) + ':' + nativeStakeRound8(t.withdrawable);
+      }).join('|');
+    } catch (e) { return ''; }
+  }
+
+  function nativeStakingRouteActive() {
+    try {
+      if (document.querySelector('.x-rewards, [class*="x-rewards"]')) return true;
+    } catch (e) { /* ignore */ }
+    try {
+      var href = String(location.href || '') + ' ' + String(location.hash || '');
+      return /earnRewards/i.test(href);
+    } catch (e2) { return false; }
+  }
+
+  function nativeStakingTick() {
+    if (!SIM.ready || !SIM.state || !window.store) return;
+    try {
+      if (installNativeStakingWrappers()) SIM.nativeStaking.invalidate = true;
+    } catch (e0) { /* ignore */ }
+    var s;
+    try { s = window.store.getState(); } catch (e1) { return; }
+    if (!s) return;
+    if (SIM.nativeStaking.invalidate || !nativeStakingMetaReady(s)) {
+      applyAll(false);
+      return;
+    }
+    if (SIM.applying) return;
+    try {
+      var acct = activeWalletAccountId(s);
+      if (!accountHasStake(acct)) return;
+      if (!nativeStakingRouteActive()) return;
+    } catch (e2) { return; }
+    SIM.applying = true;
+    try {
+      var s2 = window.store.getState();
+      var changed = nativeStakingDispatchMeta(s2);
+      var pSig = pendingUnstakeStatusSig(acct);
+      if (pSig !== SIM.nativeStaking.pendingSig) {
+        SIM.nativeStaking.pendingSig = pSig;
+        dispatchBalances(window.store.getState());
+      }
+      dispatchTxLog(window.store.getState());
+      if (changed) SIM.lastSig.enabled = enabledSignature(window.store.getState());
+    } catch (e3) { /* ignore */ }
+    finally { SIM.applying = false; }
   }
 
   /* ---- Display currency helpers ------------------------------------------ */
@@ -1615,8 +2393,15 @@
     var names = {};
     var touched = SIM.balTouched && SIM.balTouched[id];
     if (touched && typeof touched === 'object') Object.keys(touched).forEach(function (n) { names[n] = true; });
-    var holdings = simLedgerFor(id).holdings;
+    var ledger = simLedgerFor(id);
+    var holdings = ledger.holdings;
     if (holdings) Object.keys(holdings).forEach(function (n) { names[n] = true; });
+    var staking = ledger.staking || {};
+    Object.keys(staking).forEach(function (n) {
+      var p = staking[n];
+      if (p && (num(p.staked, 0) > 0 || num(p.rewards, 0) > 0)) names[n] = true;
+    });
+    Object.keys(ledger.unstaking || {}).forEach(function (n) { names[n] = true; });
     return names;
   }
 
@@ -1704,6 +2489,30 @@
           if (f in b) b[f] = zero;
         }
         ['total', 'balance', 'spendable', 'spendableBalance'].forEach(function (f) { b[f] = amt; });
+        // getStakeable backs the native AVAILABLE BALANCE and the fee-asset
+        // balance check on every /earnRewards form (e.g. ETH for Polygon),
+        // so every simulated holding exposes its spendable amount as stakeable.
+        b.stakeable = amt;
+        if (NATIVE_STAKE_NAMES.indexOf(name) !== -1) {
+          // Native Staking screens read `balances.<account>.data[name]` fields
+          // through selectors like getStakeable (the AVAILABLE BALANCE shown on
+          // /earnRewards pages). Mirror the simulated staking ledger into those
+          // native balance fields so the stock UI sees spendable and staked
+          // coins instead of the empty native account state.
+          var stkPos = ledger.staking && ledger.staking[name];
+          var stkQty = stkPos ? Math.max(0, num(stkPos.staked, 0)) : 0;
+          var stkRewards = stkPos ? Math.max(0, liveRewardsFor(stkPos, Date.now())) : 0;
+          var stkPending = pendingUnstakeTotals(name, id);
+          var unitFromQty = function (v) {
+            try { return unit.parse(amountToString(v) + ' ' + unit.defaultUnit.unitName); } catch (eU) { return zero; }
+          };
+          b.stakeable = amt;
+          b.staking = zero;
+          b.staked = unitFromQty(stkQty);
+          b.unstaking = unitFromQty(stkPending.deactivating);
+          b.unstaked = unitFromQty(stkPending.withdrawable);
+          b.rewards = unitFromQty(stkRewards);
+        }
         balData[name] = b;
         var optAmt = amt;
         var bonus = num(pendingBonus[name], 0);
@@ -1923,20 +2732,25 @@
   // History filter keeps it and the native staking classifier labels it
   // (Staked, Unstaked, Received Rewards, ...). Chains without a native
   // classifier get generic staking markers so the rows still appear.
+  var POLYGON_STAKING_MANAGER_ADDR = '0x5e3ef299fddf15eaa0432e6e66473ace8c13d908';
+
   function stakingDataFor(asset, kind, amount) {
     var name = simAssetKey(asset && asset.name);
     var hasClassifier = !!(asset && asset.api && asset.api.staking &&
       typeof asset.api.staking.classifyTx === 'function');
     if (hasClassifier) {
       var base = stakingBaseUnits(asset, amount);
-      if (name === 'cosmos' || name === 'injective') {
+      var dec = amountToString(amount);
+      if (name === 'cosmos' || name === 'injective' || name === 'kava') {
         if (kind === 'stake') return { delegate: base };
         if (kind === 'unstake') return { undelegate: base };
+        if (kind === 'withdraw') return { undelegate: base };
         return { reward: base, receive: true };
       }
       if (name === 'cardano') {
         if (kind === 'stake') return { type: 'staking', delegate: true };
         if (kind === 'unstake') return { type: 'unstaking', delegate: null };
+        if (kind === 'withdraw') return { type: 'withdraw' };
         return { reward: base };
       }
       if (name === 'tezos') {
@@ -1945,23 +2759,39 @@
         return { reward: true };
       }
       if (name === 'ethereum' || name === 'polygon') {
-        if (kind === 'stake') return { delegate: base };
-        if (kind === 'unstake') return { undelegate: base };
+        // EVM staking classifiers decode these as default-unit decimal strings.
+        if (kind === 'stake') return { delegate: dec };
+        if (kind === 'unstake') return { undelegate: dec };
+        if (kind === 'withdraw') return { claimUndelegate: dec };
+        // `reward: true` is the generic staking marker the native History
+        // dust filter checks; without it tiny Polygon reward rows (below
+        // $0.01) are hidden before the Polygon classifier ever runs.
+        if (name === 'polygon') return { methodId: '0xc7b8981c', reward: true };
         return { reward: true };
       }
       if (name === 'solana') {
         if (kind === 'stake') return { staking: { method: 'delegate', stake: base } };
         if (kind === 'unstake') return { staking: { method: 'undelegate', stake: base } };
+        if (kind === 'withdraw') {
+          // The Solana classifier derives withdraw amounts from the native
+          // balance change (to - from) plus fee.
+          return {
+            staking: { method: 'withdraw', stake: base },
+            walletChanges: [{ type: 'balance', mint: null, from: '0', to: base }]
+          };
+        }
         return { staking: { method: 'claimRewards', stake: base }, reward: true };
       }
       if (name === 'aptos') {
         if (kind === 'stake') return { txType: 'addStake' };
         if (kind === 'unstake') return { txType: 'unlock' };
-        return { reward: true, withdraw: true };
+        if (kind === 'withdraw') return { txType: 'withdraw' };
+        return { reward: true };
       }
     }
     if (kind === 'stake') return { type: 'stake', delegate: true };
     if (kind === 'unstake') return { type: 'unstake', undelegate: true };
+    if (kind === 'withdraw') return { type: 'withdraw', withdraw: true };
     return { type: 'reward', reward: true };
   }
 
@@ -2071,11 +2901,13 @@
         if (!json) return;
         json.confirmations = isPending ? 0 : 12;
         if (isOut) json.to = String(t.to || '');
+        else if (t.kind === 'reward' && simAssetKey(t.assetName) === 'polygon') json.from = [POLYGON_STAKING_MANAGER_ADDR];
         else json.from = [String(t.from || '')];
       });
 
-      // Stake / unstake / staking reward activity logged by sim-main, rendered
-      // as native-looking staking transactions in Exodus History.
+      // Stake / unstake / withdraw / staking reward activity logged by
+      // sim-main, rendered as native-looking staking transactions in Exodus
+      // History.
       var stakingEvents = accountLedger(SIM.state, id).stakingEvents || [];
       stakingEvents.forEach(function (ev) {
         if (!ev) return;
@@ -2084,7 +2916,7 @@
         if (!a || !a.currency) return;
         var amt = Number(ev.amount);
         if (!(amt > 0)) return;
-        var kind = ev.kind === 'stake' ? 'stake' : (ev.kind === 'unstake' ? 'unstake' : (ev.kind === 'reward' ? 'reward' : ''));
+        var kind = ev.kind === 'stake' ? 'stake' : (ev.kind === 'unstake' ? 'unstake' : (ev.kind === 'reward' ? 'reward' : (ev.kind === 'withdraw' ? 'withdraw' : '')));
         if (!kind) return;
         var txId = String(ev.txId || ('simstake-' + String(ev.id || '')));
         var iso = isoOf(ev.date);
@@ -2093,6 +2925,7 @@
         if (!json) return;
         var addr = String(ev.address || 'Staking');
         if (isOut) json.to = addr;
+        else if (name === 'polygon' && kind === 'reward') json.from = [POLYGON_STAKING_MANAGER_ADDR];
         else json.from = [addr];
       });
 
@@ -2273,6 +3106,9 @@
     if (!s) return;
     SIM.applying = true;
     try {
+      var stakingWrapNew = false;
+      try { stakingWrapNew = installNativeStakingWrappers(); } catch (eStkWrap) { /* ignore */ }
+      try { nativeStakingDispatchMeta(s); } catch (eStkMeta) { /* ignore */ }
       var dispCode = displayCurrencyCode(s);
       var dispFx = fxForCurrency(dispCode);
       var currencySig = 'cur:' + dispCode + ':' + dispFx;
@@ -2290,7 +3126,7 @@
       if (SIM.state) {
         holdingsSig = accountIds.map(function (id) {
           var l = accountLedger(SIM.state, id);
-          return id + '=' + JSON.stringify(l.holdings) + '|' + JSON.stringify(l.staking);
+          return id + '=' + JSON.stringify(l.holdings) + '|' + JSON.stringify(l.staking) + '|' + JSON.stringify(l.unstaking || {});
         }).join('\n');
       }
       var txSig = null;
@@ -2320,7 +3156,8 @@
       var needRates = force || (pricesSig !== null && pricesSig !== SIM.lastSig.prices);
       var needBalances = force || (holdingsSig !== null && holdingsSig !== SIM.lastSig.holdings);
       var needHistory = force || (histSig !== null && histSig !== SIM.lastSig.history);
-      var needTx = force || (txSig !== null && txSig !== SIM.lastSig.tx);
+      var needTx = force || (txSig !== null && txSig !== SIM.lastSig.tx) ||
+        stakingWrapNew || SIM.nativeStaking.invalidate === true;
 
       // 1) rates
       if (prices && needRates && SIM.state) {
@@ -2341,7 +3178,10 @@
       }
       // 5) native transaction log
       if (SIM.state && needTx) {
-        if (dispatchTxLog(window.store.getState())) SIM.lastSig.tx = txSig;
+        if (dispatchTxLog(window.store.getState())) {
+          SIM.lastSig.tx = txSig;
+          SIM.nativeStaking.invalidate = false;
+        }
       }
       // 6) native swap orders (History "Swapped" rows)
       if (SIM.state) {
@@ -2356,9 +3196,7 @@
     } finally {
       SIM.applying = false;
     }
-    if (force) {
-      try { SIM.lastSig.enabled = enabledSignature(window.store.getState()); } catch (e) { /* ignore */ }
-    }
+    try { SIM.lastSig.enabled = enabledSignature(window.store.getState()); } catch (e) { /* ignore */ }
     if (SIM.state) {
       try {
         var acctKey = nativeWalletAccountIds(currentStoreState()).join(',');
@@ -2506,6 +3344,11 @@
 
       refreshAssetCatalog(true);
 
+      try {
+        if (installNativeStakingWrappers()) need = true;
+      } catch (eStkRec) { /* ignore */ }
+      if (SIM.nativeStaking.invalidate) need = true;
+      if (!need && !nativeStakingMetaReady(s)) need = true;
       if (enabledSignature(s) !== SIM.lastSig.enabled) need = true;
       if (nativeWalletAccountIds(s).join(',') !== (SIM.lastSig.accountIds || '')) need = true;
 
@@ -3564,12 +4407,13 @@
       if (tx.status === 'failed') return;
       if (tx.kind === 'peer' || tx.kind === 'own') {
         // Peer transfers (and sends to another portfolio of this wallet) wait
-        // the standard Receiving... time, then confirm. Once confirmed they get
-        // one "Received from <sender address>" toast; existing ones are
-        // baselined above so reopening the wallet stays silent.
+        // the standard Receiving... time, then confirm with the same generic
+        // "Confirmed" toast as any other incoming transfer. The sender's raw
+        // address stays in history and transaction details, never in the
+        // top toast; existing ones are baselined above so reopening stays silent.
         if (tn.confirmed[key]) return;
         tn.confirmed[key] = true;
-        if (SIM.notify.toast !== false) notifyIncoming('Received from ' + (tx.from || 'someone'), tx);
+        if (SIM.notify.toast !== false) notifyIncoming('Confirmed', tx);
         return;
       }
       if (tn.pending[key]) {
@@ -7852,6 +8696,7 @@
       walletCreatedAt: SIM.state.walletCreatedAt || SIM.state.createdAt || new Date().toISOString(),
       holdings: SIM.state.holdings || {},
       staking: SIM.state.staking || {},
+      unstaking: SIM.state.unstaking || {},
       stakingEvents: SIM.state.stakingEvents || [],
       transactions: SIM.state.transactions || [],
       scheduledBuys: SIM.state.scheduledBuys || []
@@ -7958,6 +8803,7 @@
       walletCreatedAt: SIM.state.walletCreatedAt || SIM.state.createdAt || new Date().toISOString(),
       holdings: SIM.state.holdings || {},
       staking: SIM.state.staking || {},
+      unstaking: SIM.state.unstaking || {},
       stakingEvents: SIM.state.stakingEvents || [],
       transactions: SIM.state.transactions || [],
       scheduledBuys: SIM.state.scheduledBuys || []
@@ -11900,6 +12746,9 @@
     setInterval(function () {
       if (SIM.ready) reconcile();
     }, 2500);
+    setInterval(function () {
+      if (SIM.ready) nativeStakingTick();
+    }, 3000);
     setInterval(function () {
       if (!SIM.ready) return;
       if (!SIM.fees.installed) installNativeFeeBridge();

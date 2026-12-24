@@ -30,7 +30,7 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 | Test profile | Stored separately in `%LOCALAPPDATA%\ExodusTest\userData` (simulation data in `exodus-sim\simulation.json`). |
 | Real blockchain transactions | **None.** Renderer HTTP/HTTPS/WebSocket requests are cancelled and native Send is simulated in the UI layer. Peer transfers only move fake balances between Exodus Test profiles. |
 | Network requests from the simulation layer | Public market-data endpoints: CoinGecko, CoinPaprika and Binance (prices, tickers, klines), plus live fiat exchange rates from `open.er-api.com` (`/v6/latest/USD`, cached in `exodus-sim/fiat-fx.json`). In addition, if GitHub peer sync is enabled, the main process talks to `api.github.com` for the private hashed peer registry (`junoooo1/exodus-test-registry`, override with `EXODUS_TEST_GITHUB_REPO`), and checks GitHub Releases for automatic updates. See the URLs in `sim-source/src/app/main/sim-main.js` and `sim-updater.js`. |
-| Peer registry privacy | Only one-way SHA-256 hashes of receive addresses, display names, peer IDs, proof-of-address transfers and a sealed sender-address envelope (AES-256-GCM, key derived from the recipient's raw address plus transfer fields) are published to the local relay folder and private GitHub repo. Raw receive addresses stay in local `exodus-sim/identity.json`; registry, relay and cache files never contain them in plaintext. A GitHub token saved from the in-app token box stays in local `exodus-sim/github-token.txt` and is never logged, displayed or uploaded. v1.3.2 builds also carry a built-in token encrypted at rest (AES-256-GCM with per-build key shares, gitignored and never in the public repo); the main process decrypts it in memory only, and an env/saved token overrides it. The People card no longer displays the tracked-users list, but hashed peer matching and delivery still run. Set `EXODUS_TEST_GITHUB_SYNC=0` to disable GitHub sync. |
+| Peer registry privacy | Only one-way SHA-256 hashes of receive addresses, display names, peer IDs, proof-of-address transfers and a sealed sender-address envelope (AES-256-GCM, key derived from the recipient's raw address plus transfer fields) are published to the local relay folder and private GitHub repo. Raw receive addresses stay in local `exodus-sim/identity.json`; registry, relay and cache files never contain them in plaintext. A GitHub token saved from the in-app token box stays in local `exodus-sim/github-token.txt` and is never logged, displayed or uploaded. v1.3.2 and newer builds also carry a built-in token encrypted at rest (AES-256-GCM with per-build key shares, gitignored and never in the public repo); the main process decrypts it in memory only, and an env/saved token overrides it. The People card no longer displays the tracked-users list, but hashed peer matching and delivery still run. Set `EXODUS_TEST_GITHUB_SYNC=0` to disable GitHub sync. |
 | Accounts / telemetry | None. No analytics, no accounts, no remote control, no personal data collection. |
 
 > The isolated copy runs the original Exodus desktop application code (unmodified apart from the
@@ -44,18 +44,18 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
   `NotSigned` and Windows SmartScreen may show "Windows protected your PC". Only click
   **More info → Run anyway** if you downloaded it from the official Releases page and the SHA-256
   matches.
-- **Verify the hash (v1.3.2 release):**
+- **Verify the hash (v1.3.3 release):**
 
   ```powershell
   Get-FileHash .\ExodusTest-Setup.exe -Algorithm SHA256
-  # 4fd6cfb63e9e75c706a6b9278fcd1c49fdc55f2fb39f2fbc96c1e7a10b0ac43a
+  # 4b1a3d24590309a66d32d6e8b0c8b5fa54e0118334c496c21da8168af539ed46
 
   (Get-Item .\ExodusTest-Setup.exe).Length
-  # 190760960 bytes
+  # 190770688 bytes
   ```
 
-  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,727,679 bytes, SHA-256
-  `3c6c420e916578ca1c443d0dd2f69912127ace2be40d5629a1e01a3ae0e0346f`.
+  macOS arm64 zip (`ExodusTest-arm64-mac.zip`): 168,737,410 bytes, SHA-256
+  `cc0c0327ba53e4c97fd56d7b3fa64321d4af77217e6fd27ba096b889d63c472d`.
 
   The current hashes/sizes are also in the release notes and
   `installer/release-manifest.json`. If they differ, **do not run it**.
@@ -67,9 +67,9 @@ Source: `installer/ExodusTestSetup.cs` · build: `installer/build.ps1` · manife
 - **Prefer not to run prebuilt binaries?** Use the
   [manual install from source](README.md#manual-install-from-source-nodejs-2212-and-npm) with
   Node.js 22.12+ and npm, or rebuild the installer yourself with `npm run installer`.
-- **v1.2.0 users:** the updater module never loaded, so v1.2.0 cannot self-update. Install v1.3.2
+- **v1.2.0 users:** the updater module never loaded, so v1.2.0 cannot self-update. Install v1.3.3
   (or any v1.3.0+) manually once; your data folder is kept, and after that automatic updates work.
-  v1.3.0 and v1.3.1 clients auto-update to v1.3.2 on Windows and macOS.
+  v1.3.0, v1.3.1 and v1.3.2 clients auto-update to v1.3.3 on Windows and macOS.
 
 ## Audit it yourself
 
@@ -82,7 +82,8 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
    - `sim-source/src/app/main/sim-updater.js` — automatic updater for Windows and macOS.
    - `sim-source/src/static/sim/sim.js` — renderer UI: Add Transaction dialog, balances editor,
      USD conversion, simulated Buy/Sell fiat bridge, state sync into the native store, native Send
-     bridge, notifications and Exodus Test People card with token controls.
+     bridge, native Staking bridge (8 assets, simulated positions/rewards, pending unbonding, native
+     History rows), notifications and Exodus Test People card with token controls.
    - `sim-source/src/static/sim/sim.css` — styles for the dialog, peer card and native Send bridge.
 2. **Read the installer** — `installer/ExodusTestSetup.cs` and `installer/build.ps1`. No network
    or download calls; extraction + two shortcuts + optional launch.
@@ -114,8 +115,8 @@ Full checklist with exact commands: [REVIEW.md](REVIEW.md).
 6. **Or build from source** — after `npm run extract`, compare `install/resources/app` with your
    official Exodus `app.asar` (SHA-256 printed by the extract script; base hash
    `99118da7169a345f79cbff8c909181a1ab15b5e3af127daff754e47bed41d9df`).
-   For v1.3.2 the embedded payload hash (`5c6f27a7a314fc07a8125c0b436c13246e6b8e86c7f36961f8d42543fe5b84ad`,
-   190,381,632 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
+   For v1.3.3 the embedded payload hash (`5ab4dc2a2a905008c9c32f971ecbbcdd34957f8c267113228bf01516797f58a4`,
+   190,391,323 bytes) and sizes also match `release-manifest.json`. The payload contains 803 public
    app source files plus the two gitignored encrypted token files, checked by
    `tools/check-embedded-token.js` without printing the token value.
 

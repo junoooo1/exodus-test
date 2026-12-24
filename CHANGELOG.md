@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.3.3 - 2026-12-24
+
+### Added
+- **Native Staking simulation for all 8 staking assets:** the stock Exodus Staking UI (`/earnRewards` dashboard and asset pages) now runs on the local simulation ledger for Aptos (APT), Cardano (ADA), Cosmos (ATOM), Injective (INJ), Kava (KAVA), Polygon (MATIC), Solana (SOL) and Tezos (XTZ). Every dashboard card is enabled with its APY and all-time earnings (Aptos 6.80%, Cardano 2.80%, Cosmos 15.58%, Injective 11.84%, Kava 13.41%, Polygon 4.20%, Solana 7.40%, Tezos 5.20%), and simulated rewards accrue continuously at that APY. No overlay or custom staking pane: the real native dashboard, asset overview, Stake, Unstake, Claim Reward, Withdraw and settings pages, validation messages, confirm dialogs and success dialogs are used.
+- **Stake, claim rewards and automatic restaking:** the native forms create and update simulated staking positions and balances. Cosmos, Injective, Kava and Polygon rewards are claimable from the native Claim Reward page; Solana and Aptos auto-compound rewards and fold accrued rewards into the pending amount on a full unstake. Cosmos, Injective and Kava expose the native `Automatically restake ... rewards` toggle, persisted per portfolio and asset and restored on reload.
+- **Per-chain pending unbonding:** unbonding chains move unstaked amounts into pending positions instead of crediting the spendable balance immediately: Solana ~2 days, Polygon ~4 days, Aptos ~14 days, Cosmos/Injective/Kava ~21 days. Solana, Polygon and Aptos positions first show as deactivating, become `READY TO CLAIM` / Withdrawable when matured, and credit the spendable balance after the native Withdraw confirmation. Cosmos, Injective and Kava release automatically when the unbonding period ends. Cardano and Tezos (`unbonding.kind: none`) credit principal and rewards immediately.
+- **Native History staking rows:** History lists Staked, Unstaked, Unstaking Complete and Received Rewards rows for the simulated staking transactions. Polygon MATIC reward claims are now included even when their simulated value is under $0.01 (the native History dust filter now sees a staking marker).
+
+### Changed
+- **Incoming transfer confirmation toast:** incoming peer and own-address transfers show the native `Receiving...` toast while pending and then confirm with a `Confirmed` toast instead of `Received from <address>`. The raw sender address remains in History and transaction details.
+
+### Fixed
+- **Staking backups:** Export Backup / Import Backup include staking positions, pending unstaking entries and staking events, so pending unbonding round-trips through a backup; older backups without those fields import cleanly. Importing a backup normalizes staking state and restarts the automatic unbonding release timer.
+- **Staking state persistence:** pending unstakes, staking positions, the auto-restake toggle and History rows survive a renderer reload; the state file keeps the original pending timestamps.
+- **Native staking validation:** below-minimum, over-balance and nothing-to-claim / nothing-to-stake states are handled by the native forms and dialogs (inline messages, disabled buttons, native error modals) without crashing.
+
+### Notes
+- **Simulation only:** staking operations only change simulated balances and the local `simulation.json`; nothing is signed, broadcast or staked on a real blockchain.
+- **Updater/feed compatibility kept:** v1.3.0, v1.3.1 and v1.3.2 clients on Windows and macOS auto-update to v1.3.3 with portfolios, settings and `--datadir` preserved.
+
 ## v1.3.2 - 2026-12-24
 
 ### Added
